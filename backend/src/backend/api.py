@@ -225,3 +225,10 @@ def chat(req: ChatIn) -> ChatOut:
 def model_error(e: llm.ProviderError) -> HTTPException:
     # 429 only when every provider is rate limited, so the browser can wait and retry
     return HTTPException(429 if e.status == 429 else 502, str(e))
+
+
+def serve() -> None:
+    """Entry point for `uv run backend`."""
+    import uvicorn
+
+    uvicorn.run("backend.api:app", port=8000)
