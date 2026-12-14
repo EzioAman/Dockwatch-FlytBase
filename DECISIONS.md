@@ -87,6 +87,33 @@ I have **not verified** current free tiers. Candidates to check: Hugging Face Sp
 - Free stock clips, each with its own licence (not CC0) ⚠ check each clip: Coverr https://coverr.co/stock-video-footage/outdoor-parking-lot · Mixkit https://mixkit.co/free-stock-video/aerial/ · Pixabay videos.
 - Not found or checked: Okutama-Action, Pexels drone clips.
 
+**Chosen test footage: MEVA dataset (decided 2026-12-14)**
+- What it is: real fixed security-camera video of a site with people and vehicles. The collection is "Multiview Extended Video with Activities" (MEVA) by Kitware Inc. and IARPA, filmed at the Muscatatuck Urban Training Complex (MUTC) in Butlerville, Indiana, in March 2018.
+- Licence: **CC BY 4.0**. Credit "MEVA dataset, Kitware Inc. and IARPA, CC BY 4.0" in the report and the video.
+  - Licence file: https://mevadata.org/resources/MEVA-data-license.txt (linked from the AWS listing; not opened directly)
+  - The licence is stated in the paper: https://arxiv.org/abs/2012.00914
+  - NIST hosts the licence text: https://actev.nist.gov/uassets/15
+- Dataset page: https://registry.opendata.aws/mevadata/. The public bucket `s3://mevadata-public-01/` needs no AWS account.
+- **Raw clips used** (5 min each, 1920x1080 at 30 fps, `.avi`):
+  - Pickup clip: https://mevadata-public-01.s3.amazonaws.com/drops-123-r13/2018-03-15/15/2018-03-15.14-55-07.15-00-07.hospital.G436.r13.avi. People wait at the kerb, a grey car pulls up at about 3:20, and other cars arrive and leave. MEVA's own labelled examples cut from this recording are "vehicle picks up person" and "vehicle U-turn".
+  - Parking clip: https://mevadata-public-01.s3.amazonaws.com/drops-123-r13/2018-03-07/12/2018-03-07.11-55-01.12-00-01.school.G328.r13.avi. Seven parked cars that never move, one cyclist and two pedestrians. Use it as a quiet "nothing happened" check.
+- **Conversion:** both clips were converted to browser-playable MP4 using the ffmpeg bundled in `imageio-ffmpeg`: `-vf scale=960:-2 -c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -an -movflags +faststart`. They are stored in `dataset/videos/`, which git ignores; full provenance, checksums and a script that recomputes the camera numbers are in `dataset/README.md`. The files keep their MEVA names, because the app reads the start time and camera from the file name.
+- **Do not use** MEVA's `examples/videos/*.mp4`. They have the activity labels drawn onto the video, so the model would just read the answer.
+- **Site map PDF:** https://mevadata-public-01.s3.amazonaws.com/phase2-known-facility-site-map.pdf. It shows camera locations (approximate) and the areas each camera covers: G436 is "PTZ / stationary" and covers roads 1-3; G328 is "fixed" and covers parking 2 and 3 and the carport.
+- **Camera calibration (real telemetry):** https://gitlab.kitware.com/meva/meva-data-repo/-/tree/master/metadata/camera-models/krtd
+  - These are KRTD files (intrinsics K, rotation R, translation T, distortion D) in east-north-up metres. The origin is lat 39.04977294, lon -85.52924953, 205 m above the WGS84 ellipsoid (from the krtd README, which matches `s3://mevadata-public-01/mutc-3d-model/README.txt`).
+  - The clip-to-calibration mapping comes from `metadata/meva-clip-camera-and-time-table.txt`:
+    - G436 clip uses `2018-03-05.18-10-00.18-15-00.hospital.G436.krtd`
+    - G328 clip uses `2018-03-05.13-25-01.13-30-01.school.G328.krtd`
+  - Copies are in `backend/src/backend/cameras/`.
+  - Computed by `backend/src/backend/telemetry.py`:
+    - G436: 39.048601, -85.529009, 13.3 m up, facing 350°, tilt -8.9°, field of view 28.7°
+    - G328: 39.050499, -85.528535, 5.9 m up, facing 152°, field of view 67.5°
+  - Both match the camera arrows in the site-map PDF.
+- **Time:** file-name times are MUTC local time, **UTC-4** (stated in `metadata/gps/README.md`; GPX logs are in UTC). Site clock = start time in the file name + video seconds.
+- **What MEVA does not give us:** drone telemetry for these clips. The cameras are fixed, so their telemetry is real but static, and the fixed camera stands in for a docked drone hovering in place. MEVA also has drone video (`uav-drop-01`, 45 clips, 27.8 GB, two DJI Inspire-1 v2 drones), but its readme mentions no GPS or flight log. It is not downloaded.
+- Not used yet: GPS logs carried by the actors (`metadata/gps/`, one fix every 10 s), which track people, not cameras.
+
 **FlytBase UI (no official design files found; only docs and marketing pages)**
 - Multi-View Dashboard, three panels (fleet status left, live video bottom, 3D map right): https://docs.flytbase.com/in-flight-modules/how-to-manage-your-flight-operations/multi-view-dashboard
 - Cockpit 3.0, single drone, with Split/Video/Map modes and dock status: https://docs.flytbase.com/in-flight-modules/how-to-manage-your-flight-operations/cockpit-3-0
@@ -176,19 +203,25 @@ Still required by the PDF regardless: tests, a short spec, an architecture diagr
 **Dashboard prototype (2026-12-14, scratchpad only, not in `frontend/` yet)**
 - Layout follows the user's reference: alerts/events/frames list on the left · **satellite map in the centre** · video at top right with **captured clips** below it · analyst panel on the far right.
 - **Map:** Leaflet 1.9.4 + Esri World Imagery tiles, no key. ⚠ Esri's terms for free use in Leaflet are unclear (one old forum answer says it needs an ArcGIS account), so check before deploying. The centre is Pune (18.5528, 73.8266) for now.
-- **Demo clip:** Freeport Surfside Jetty County Park drone footage, Wikimedia Commons, **CC BY 3.0** (credit shown under the player). Streamed from Commons as a 480p transcode (~23 MB), not stored in the repo.
+- ~~**Demo clip:** Freeport Surfside Jetty County Park drone footage, Wikimedia Commons, CC BY 3.0~~. Removed with the mock data on 2026-12-14; replaced by MEVA footage (see §3, Chosen test footage).
 - The clip thumbnails are real frames captured in the browser from the video at each event's timestamp.
 
 **D7b:** postponed by the user. The backend host will be chosen later.
 
-**D17. YOLO** (open)
-- [ ] A. VLM only (fewest moving parts; identity is approximate)
+**D17. YOLO** (decided 2026-12-14: A for now; YOLO later if time allows)
+- [x] A. VLM only (fewest moving parts; identity is approximate)
 - [ ] B. YOLO as a pre-filter + tracker, VLM for descriptions (stable IDs, fewer VLM calls; more setup, AGPL)
 
-**D15. Embeddings for Qdrant** (open)
-- [ ] A. Embed the VLM's text captions with a small local model in the backend (fastembed; needs onnxruntime, so Python 3.14). No API.
+**D15. Embeddings for Qdrant** (decided 2026-12-14: A, fastembed 0.9.1 + BAAI/bge-small-en-v1.5, 384-d)
+- [x] A. Embed the VLM's text captions with a small local model in the backend (fastembed; needs onnxruntime, so Python 3.14). No API.
 - [ ] B. A hosted embedding API (provider and free tier to check).
 - [ ] C. Qdrant Cloud's built-in inference (⚠ not verified that it exists on the free tier).
+
+**D18. Q&A agent model** (decided 2026-12-14): `MODEL_NAME` (openai/gpt-oss-120b on Groq), tool calls via the plain groq SDK inside a LangGraph loop. It reads stored VLM records, not images.
+
+**D19. Cross-frame context** (decided 2026-12-14): each /analyze call gets the previous frame's description.
+
+**D20. Rate-limit fallback** (decided 2026-12-14): every model call (vision and agent) goes to Groq first. Only when Groq returns 429 does the same request go to OpenRouter `OPENROUTER_MODEL_NAME` (`openrouter/free`, which routes each request to some free model; the model that actually answered is returned and shown). Other Groq errors do not fall back. The agent answers from whatever frames are already in memory; when the video is not fully analysed, it is told how many frames are missing and must say its answer covers only part of the video. Tradeoff: free fallback models vary per request, and one listed placeholder "0 people" entries at confidence 0, which are now dropped.
 
 **D16. Frontend hosting** (open)
 - [ ] A. Keep Vercel (frontend) + HF (backend)

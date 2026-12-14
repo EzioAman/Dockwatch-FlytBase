@@ -36,3 +36,6 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 .DS_Store
+
+# MEVA test footage (CC BY 4.0); provenance and checksums are in dataset/README.md
+dataset/videos/

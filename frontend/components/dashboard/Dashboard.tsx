@@ -2,13 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState } from "react"
 import dynamic from "next/dynamic"
-import { Upload } from "lucide-react"
+import { Send, Upload } from "lucide-react"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
-import { RateLimited, analyzeFrame, mmss, type FrameAnalysis, type Label } from "./api"
+import { RateLimited, analyzeFrame, askAgent, getClip, mmss, siteClock, type Camera, type ChatMessage, type ClipInfo, type Coverage, type FrameAnalysis, type Label } from "./api"
 
 // Leaflet reads window on import, so the map renders only in the browser.
 const MapView = dynamic(() => import("./MapView").then((m) => m.MapView), { ssr: false, loading: () => <div className="h-full w-full bg-card" /> })
@@ -26,15 +26,17 @@ interface Frame {
   thumb: string
   status: "analysing" | "done" | "error"
   analysis?: FrameAnalysis
+  stored?: boolean // saved to the agent's memory
+  model?: string // provider/model that analysed it
   error?: string
 }
 
 // Sample frames from the uploaded video in the browser and send each one to the backend, in order.
-function useFrameIndex(src: string | null) {
-  const [run, setRun] = useState<{ src: string | null; frames: Frame[]; total: number }>({ src: null, frames: [], total: 0 })
+function useFrameIndex(src: string | null, clip: ClipInfo | null) {
+  const [run, setRun] = useState<{ src: string | null; videoId: string; frames: Frame[]; total: number }>({ src: null, videoId: "", frames: [], total: 0 })
   useEffect(() => {
     if (!src) return
-    const ctl = new AbortController(), signal = ctl.signal
+    const ctl = new AbortController(), signal = ctl.signal, videoId = crypto.randomUUID()
     const v = document.createElement("video")
     v.muted = true; v.preload = "auto"; v.src = src
     const seek = (s: number) => new Promise<void>((ok, fail) => { v.onseeked = () => ok(); v.onerror = () => fail(new Error("Video could not be decoded")); v.currentTime = s })
@@ -49,8 +51,8 @@ function useFrameIndex(src: string | null) {
     v.onloadedmetadata = async () => {
       const step = Math.max(5, v.duration / MAX_FRAMES)
       const times = Array.from({ length: Math.floor(v.duration / step) + 1 }, (_, i) => +(i * step).toFixed(1)).filter((t) => t < v.duration)
-      setRun({ src, frames: [], total: times.length })
-      let last = 0
+      setRun({ src, videoId, frames: [], total: times.length })
+      let last = 0, previous: string | null = null
       for (const t of times) {
         try {
           await seek(t)
@@ -59,7 +61,10 @@ function useFrameIndex(src: string | null) {
           for (let attempt = 0; ; attempt++) {
             await sleep(Math.max(0, last + MIN_GAP_MS - Date.now()), signal)
             last = Date.now()
-            try { update(t, { status: "done", analysis: await analyzeFrame(t, image, signal) }); break }
+            try {
+              const { analysis, stored, model } = await analyzeFrame(videoId, t, image, previous, clip, signal)
+              update(t, { status: "done", analysis, stored, model }); previous = analysis.description; break
+            }
             catch (e) { if (!(e instanceof RateLimited) || attempt >= 2) throw e; await sleep(15000, signal) }
           }
         } catch (e) {
@@ -69,19 +74,120 @@ function useFrameIndex(src: string | null) {
       }
     }
     return () => { ctl.abort(); v.removeAttribute("src"); v.load() }
-  }, [src])
-  return run.src === src ? run : { src, frames: [] as Frame[], total: 0 }
+  }, [src, clip])
+  return run.src === src ? run : { src, videoId: "", frames: [] as Frame[], total: 0 }
+}
+
+type Turn = ChatMessage & { frames?: number[]; model?: string }
+
+// Groq is the primary provider; OpenRouter answers only when Groq is rate limited, so call that out.
+function ModelTag({ model }: { model?: string }) {
+  if (!model) return null
+  const fallback = model.startsWith("openrouter/")
+  return <span className={cn("block text-[11px]", fallback ? "text-[hsl(var(--warn))]" : "text-muted-foreground")}>
+    {fallback ? `Groq rate limited, switched to ${model}` : `via ${model}`}
+  </span>
+}
+
+// For videos with no camera data: the user may enter what they know. Lat and long are needed to place it; the rest is optional.
+const CAMERA_FIELDS = [
+  ["lat", "Latitude", -90, 90], ["lon", "Longitude", -180, 180], ["height_m", "Height (m)", -500, 10000],
+  ["heading_deg", "Heading (° from north)", 0, 360], ["tilt_deg", "Tilt (°, negative is down)", -90, 90], ["fov_deg", "Field of view (°)", 1, 180],
+] as const
+
+function CameraForm({ onSave }: { onSave: (c: Camera) => void }) {
+  const save = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    const d = new FormData(e.currentTarget)
+    const num = (k: string) => (d.get(k) === "" ? null : Number(d.get(k)))
+    onSave({
+      id: "", kind: "camera", lat: num("lat")!, lon: num("lon")!, height_m: num("height_m"), heading_deg: num("heading_deg"),
+      tilt_deg: num("tilt_deg"), fov_deg: num("fov_deg"), source: "Entered by you",
+    })
+  }
+  return (
+    <form onSubmit={save} className="pointer-events-auto mt-1 space-y-2">
+      <p className="text-xs text-muted-foreground">This video has no position data. Optionally enter what you know about the camera.</p>
+      <div className="grid grid-cols-2 gap-2">
+        {CAMERA_FIELDS.map(([k, label, min, max]) => (
+          <label key={k} className="text-xs text-muted-foreground">{label}{(k === "lat" || k === "lon") && " *"}
+            <Input name={k} type="number" step="any" min={min} max={max} required={k === "lat" || k === "lon"} className="mt-0.5 h-7 text-foreground" />
+          </label>
+        ))}
+      </div>
+      <Button type="submit" size="sm" className="h-7">Show on map</Button>
+    </form>
+  )
+}
+
+// Questions go to the agent, which answers only from frames stored for this video.
+function Chat({ videoId, coverage, onSeek }: { videoId: string; coverage: Coverage; onSeek: (t: number) => void }) {
+  const ready = coverage.analysed > 0
+  const complete = coverage.total > 0 && coverage.analysed >= coverage.total
+  const [turns, setTurns] = useState<Turn[]>([])
+  const [text, setText] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const send = async () => {
+    const q = text.trim()
+    if (!q || busy) return
+    const history: Turn[] = [...turns, { role: "user", content: q }]
+    setTurns(history); setText(""); setBusy(true); setError(null)
+    try {
+      const { answer, frames, model } = await askAgent(videoId, history.slice(-20).map(({ role, content }) => ({ role, content })), coverage)
+      setTurns([...history, { role: "assistant", content: answer, frames, model }])
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "The agent could not answer")
+    } finally { setBusy(false) }
+  }
+  return (
+    <div className="mx-4 rounded-md border">
+      <div className="max-h-72 space-y-3 overflow-y-auto p-3" aria-live="polite">
+        {turns.length === 0 && <p className="text-muted-foreground">{ready ? "Ask about this video, for example: Which cars stopped, and when?" : "Questions open once the first frame is saved to memory."}</p>}
+        {turns.map((m, i) => (
+          <div key={i} className={cn("leading-snug", m.role === "user" ? "text-muted-foreground" : "")}>
+            <span className="sr-only">{m.role === "user" ? "You:" : "Agent:"}</span>
+            <p className="whitespace-pre-wrap">{m.content}</p>
+            <ModelTag model={m.model} />
+            {m.frames && m.frames.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {m.frames.map((t) => <Button key={t} size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => onSeek(t)}>{mmss(t)}</Button>)}
+              </div>
+            )}
+          </div>
+        ))}
+        {busy && <p className="text-muted-foreground">Searching frames</p>}
+        {error && <p className="text-[hsl(var(--warn))]">{error}</p>}
+      </div>
+      <form className="flex gap-2 border-t p-2" onSubmit={(e) => { e.preventDefault(); send() }}>
+        <Input value={text} onChange={(e) => setText(e.target.value)} disabled={!ready} placeholder="Ask about this video" aria-label="Question for the agent" className="h-8" />
+        <Button type="submit" size="sm" disabled={!ready || busy || !text.trim()} aria-label="Send question"><Send className="size-4" /></Button>
+      </form>
+      {!complete && (
+        <p className="border-t px-3 py-2 text-xs text-muted-foreground">
+          Please wait for whole video to be processed so the Agent can answer with confidence on correct information.
+          {ready && ` ${coverage.analysed} of ${coverage.total} frames in memory so far.`}
+        </p>
+      )}
+    </div>
+  )
 }
 
 export function Dashboard() {
-  const [upload, setUpload] = useState<{ url: string; name: string } | null>(null)
+  // clip: start time and camera, known only for MEVA-named files; undefined while it is being looked up
+  const [upload, setUpload] = useState<{ url: string; name: string; clip?: ClipInfo | null } | null>(null)
   const [t, setT] = useState(0)
   const [filter, setFilter] = useState<Set<Label>>(new Set())
   const [flaggedOnly, setFlaggedOnly] = useState(false)
   const [from, setFrom] = useState("")
   const [to, setTo] = useState("")
   const videoRef = useRef<HTMLVideoElement>(null)
-  const { frames, total } = useFrameIndex(upload?.url ?? null)
+  const clip = upload?.clip ?? null
+  const [manual, setManual] = useState<Camera | null>(null)
+  const camera = clip?.camera ?? manual
+  const shown = (v: number | null, unit: string) => (v === null ? "not given" : `${v}${unit}`)
+  const { frames, total, videoId } = useFrameIndex(upload && upload.clip !== undefined ? upload.url : null, clip)
+  const at = (s: number) => (clip ? `${siteClock(clip.start, s).hms} (${mmss(s)})` : mmss(s))
 
   const done = frames.filter((f) => f.status === "done")
   const flagged = done.filter((f) => f.analysis!.suspicious)
@@ -103,7 +209,12 @@ export function Dashboard() {
         <Upload className="size-4" /> Upload video
         <input type="file" accept="video/*" className="sr-only" onChange={(e) => {
           const f = e.target.files?.[0]
-          if (f) { if (upload) URL.revokeObjectURL(upload.url); setUpload({ url: URL.createObjectURL(f), name: f.name }); setT(0) }
+          if (f) {
+            if (upload) URL.revokeObjectURL(upload.url)
+            const next = { url: URL.createObjectURL(f), name: f.name }
+            setUpload(next); setT(0); setManual(null)
+            getClip(f.name).catch(() => null).then((c) => setUpload((u) => (u?.url === next.url ? { ...u, clip: c } : u)))
+          }
           e.target.value = ""
         }} />
       </label>
@@ -151,10 +262,12 @@ export function Dashboard() {
               <button onClick={() => seek(f.t)} className={cn("flex w-full overflow-hidden rounded-md border bg-card text-left hover:bg-secondary", Math.abs(f.t - t) < 1 && "border-primary")}>
                 <span className={cn("w-1 shrink-0", f.analysis?.suspicious ? "bg-destructive" : f.status === "error" ? "bg-[hsl(var(--warn))]" : "bg-transparent")} />
                 <span className="flex-1 space-y-1 px-3 py-2.5">
-                  <span className="flex justify-between text-xs text-muted-foreground"><span>{mmss(f.t)}</span><span>{f.status === "analysing" ? "Analysing" : f.status === "error" ? "Failed" : ""}</span></span>
+                  <span className="flex justify-between text-xs text-muted-foreground"><span>{at(f.t)}</span><span>{f.status === "analysing" ? "Analysing" : f.status === "error" ? "Failed" : ""}</span></span>
                   {f.analysis && <span className="block leading-snug">{f.analysis.description}</span>}
                   {f.analysis?.suspicious && f.analysis.reason && <span className="block text-xs text-destructive">{f.analysis.reason}</span>}
                   {f.error && <span className="block text-xs text-[hsl(var(--warn))]">{f.error}</span>}
+                  <ModelTag model={f.model} />
+                  {f.stored === false && <span className="block text-xs text-[hsl(var(--warn))]">Not saved to memory, so the agent cannot use this frame</span>}
                   {f.analysis && f.analysis.objects.length > 0 && (
                     <span className="flex flex-wrap gap-1">
                       {f.analysis.objects.map((o, i) => (
@@ -175,9 +288,25 @@ export function Dashboard() {
 
       {/* centre: map */}
       <section className="relative min-h-0 border-r" aria-label="Map">
-        <MapView />
-        <div className="pointer-events-none absolute left-3 top-3 z-[500] rounded-md bg-background/80 px-3 py-1.5">
-          <span className="font-semibold">Map</span> <span className="text-muted-foreground">No drone position yet</span>
+        <MapView camera={camera} />
+        <div className="pointer-events-none absolute left-3 top-3 z-[500] max-w-md rounded-md bg-background/85 px-3 py-2">
+          {camera ? (
+            <>
+              <p><span className="font-semibold">Camera {camera.id}</span> <span className="text-muted-foreground">{camera.kind}{clip && `, ${clip.site} site`}</span></p>
+              <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 text-xs">
+                <dt className="text-muted-foreground">Lat, long</dt><dd>{camera.lat.toFixed(6)}, {camera.lon.toFixed(6)}</dd>
+                <dt className="text-muted-foreground">Height</dt><dd>{shown(camera.height_m, " m above ground")}</dd>
+                <dt className="text-muted-foreground">Facing</dt><dd>{shown(camera.heading_deg, "° from north")}, tilt {shown(camera.tilt_deg, "°")}, view {shown(camera.fov_deg, "°")}</dd>
+              </dl>
+              <p className="mt-1 text-[11px] text-muted-foreground">{camera.source}</p>
+              {manual && <Button size="sm" variant="outline" className="pointer-events-auto mt-1 h-6 text-xs" onClick={() => setManual(null)}>Edit position</Button>}
+            </>
+          ) : (
+            <>
+              <p><span className="font-semibold">Map</span> <span className="text-muted-foreground">{!upload ? "Upload a video to see where its camera is" : upload.clip === undefined ? "Looking up camera position" : ""}</span></p>
+              {upload && upload.clip !== undefined && <CameraForm onSave={setManual} />}
+            </>
+          )}
         </div>
       </section>
 
@@ -192,6 +321,22 @@ export function Dashboard() {
             ? <video key={upload.url} ref={videoRef} src={upload.url} controls muted playsInline className="h-full w-full object-contain" onTimeUpdate={(e) => setT(e.currentTarget.currentTime)} />
             : <div className="space-y-3 p-6 text-center"><p className="text-muted-foreground">No video loaded</p>{uploadButton}</div>}
         </div>
+        {upload && (
+          <p className="mx-4 mt-2 flex justify-between text-xs text-muted-foreground" aria-live="off">
+            {clip ? <span>Site time <span className="text-foreground">{siteClock(clip.start, t).hms}</span> {clip.start.slice(0, 10)}, UTC{clip.start.slice(-6)}</span> : <span>Site time unknown for this video</span>}
+            <span>Video {mmss(t)}</span>
+          </p>
+        )}
+
+        {upload && (
+          <>
+            <h2 className="px-4 pb-2 pt-5 font-semibold">Ask the agent</h2>
+            <Chat key={videoId} videoId={videoId} onSeek={seek} coverage={{
+              analysed: frames.filter((f) => f.stored).length, total,
+              missing: frames.filter((f) => !f.stored).map((f) => f.t).slice(0, 60),
+            }} />
+          </>
+        )}
 
         <div className="flex items-baseline justify-between px-4 pb-2 pt-5">
           <h2 className="font-semibold">Captured frames</h2>
@@ -205,7 +350,7 @@ export function Dashboard() {
                 <img src={f.thumb} alt={f.analysis?.description ?? `Frame at ${mmss(f.t)}`} className="w-full" />
                 {f.status === "analysing" && <span className="absolute inset-x-0 bottom-0 bg-black/60 px-2 py-0.5 text-[11px]">Analysing</span>}
               </span>
-              <span className="mt-1 block text-xs text-muted-foreground">{mmss(f.t)}</span>
+              <span className="mt-1 block text-xs text-muted-foreground">{at(f.t)}</span>
             </button>
           ))}
           {upload && total > frames.length && <div className="grid aspect-video place-items-center rounded-md border border-dashed text-xs text-muted-foreground">Capturing</div>}

@@ -1,0 +1,32 @@
+[
+ {
+  "url": "https://mevadata-public-01.s3.amazonaws.com/drops-123-r13/2018-03-15/15/2018-03-15.14-55-07.15-00-07.hospital.G436.r13.avi",
+  "size_bytes": 231514846,
+  "s3_etag": "59f4ac51902c81c251f57ab3989332ea-28",
+  "last_modified": "2021-06-21T03:40:27.000Z"
+ },
+ {
+  "url": "https://mevadata-public-01.s3.amazonaws.com/drops-123-r13/2018-03-07/12/2018-03-07.11-55-01.12-00-01.school.G328.r13.avi",
+  "size_bytes": 143266914,
+  "s3_etag": "3f95d56b3ad8ffa9d8202561d59962fb-18",
+  "last_modified": "2021-06-21T02:53:07.000Z"
+ },
+ {
+  "file": "videos/2018-03-07.11-55-01.12-00-01.school.G328.mp4",
+  "size_bytes": 6421849,
+  "sha256": "c1c9bf0da6a51eb316a0e55483465cb4939baae2f1119aadc7489fc8408ba3ed"
+ },
+ {
+  "file": "videos/2018-03-15.14-55-07.15-00-07.hospital.G436.mp4",
+  "size_bytes": 23703821,
+  "sha256": "30f6aae1644c35ad314ce2f0a27ef4ce29da4ab5e217127f10d042e8beb6098a"
+ },
+ {
+  "file": "calibration/2018-03-05.13-25-01.13-30-01.school.G328.krtd",
+  "sha256": "3d6cb0075befbc9b4c31d6412a2a903374a71e4b7884362b08ee8aa880993653"
+ },
+ {
+  "file": "calibration/2018-03-05.18-10-00.18-15-00.hospital.G436.krtd",
+  "sha256": "2dd4addfd412bf8b46dd30b47203d47182dc9ea14dda97f29838fcd659197088"
+ }
+]
