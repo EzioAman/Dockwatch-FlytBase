@@ -1,0 +1,19 @@
+/* Written here: the supplied snippet imports ToastStack.css but did not include it. Uses the app's theme tokens. */
+.tst { position: fixed; right: 20px; bottom: 20px; z-index: 1000; }
+.tst-toast {
+  position: absolute; left: 0; right: 0; top: 0; transform-origin: top center;
+  display: flex; align-items: center; gap: 10px; padding: 0 10px 0 14px;
+  border-radius: var(--tst-r); background: hsl(var(--popover)); color: hsl(var(--popover-foreground));
+  box-shadow: 0 0 0 1px hsl(var(--border)), 0 8px 24px rgb(0 0 0 / 0.35);
+}
+.tst-toast:not([data-front]) { background: color-mix(in srgb, hsl(var(--popover)) 85%, hsl(var(--muted))); }
+.tst-icon { display: flex; flex-shrink: 0; }
+.tst-toast[data-kind="warning"] .tst-icon { color: hsl(var(--warn)); }
+.tst-toast[data-kind="error"] .tst-icon { color: hsl(var(--destructive)); }
+.tst-toast[data-kind="success"] .tst-icon { color: hsl(142 60% 45%); }
+.tst-text { display: flex; min-width: 0; flex: 1; flex-direction: column; font-size: 13px; line-height: 1.3; }
+.tst-text b { font-weight: 600; }
+.tst-text span { overflow: hidden; color: hsl(var(--muted-foreground)); text-overflow: ellipsis; white-space: nowrap; }
+.tst-x { display: flex; flex-shrink: 0; padding: 4px; border-radius: 6px; color: hsl(var(--muted-foreground)); }
+.tst-x:hover { background: hsl(var(--accent)); color: hsl(var(--foreground)); }
+.tst-x:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 1px; }

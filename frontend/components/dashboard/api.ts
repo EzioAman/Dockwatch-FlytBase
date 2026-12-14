@@ -44,6 +44,11 @@ export interface Camera {
 // start: ISO time with the site's UTC offset; null for videos that are not named like a MEVA clip
 export interface ClipInfo { start: string; site: string; camera: Camera | null }
 
+// seconds the backend will keep skipping Groq after a rate limit (0 = Groq in use)
+export async function groqCooldown(): Promise<number> {
+  try { return (await (await fetch(`${API_URL}/health`)).json()).groq_cooldown_s ?? 0 } catch { return 0 }
+}
+
 export async function getClip(name: string): Promise<ClipInfo | null> {
   const r = await fetch(`${API_URL}/clip?name=${encodeURIComponent(name)}`)
   return r.ok ? r.json() : null

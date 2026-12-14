@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from pathlib import Path
 
 from fastembed import TextEmbedding
 from qdrant_client import QdrantClient, models
@@ -16,17 +17,28 @@ MAX_RESULTS = 30  # one video is at most 30 sampled frames
 UNAVAILABLE = (RuntimeError, ResponseHandlingException, UnexpectedResponse)
 
 _db: QdrantClient | None = None
+store = "none"  # "cloud" or "local", for /health
+# on-disk fallback when Qdrant Cloud is unreachable; same API, one process at a time
+LOCAL_PATH = Path(__file__).resolve().parents[2] / ".qdrant-local"
 _embedder: TextEmbedding | None = None
 
 
 def db() -> QdrantClient:
-    global _db
+    global _db, store
     if _db is None:
         url = os.getenv("QDRANT_URL")
-        if not url:
-            raise RuntimeError("QDRANT_URL is not set on the server")
-        client = QdrantClient(url=url, api_key=os.getenv("QDRANT_API_KEY"))
-        ensure_collection(client)  # cache only after this succeeds, so a failed first connect is retried
+        try:
+            if not url:
+                raise RuntimeError("QDRANT_URL is not set on the server")
+            client = QdrantClient(url=url, api_key=os.getenv("QDRANT_API_KEY"), timeout=10)
+            ensure_collection(client)
+            store = "cloud"
+        except UNAVAILABLE as e:
+            # shortcut: local store for this machine only; frames saved here are not in the cloud cluster. Remove once the cloud is reachable.
+            print(f"Qdrant Cloud unavailable ({e!r}); using local store at {LOCAL_PATH}")
+            client = QdrantClient(path=str(LOCAL_PATH))
+            ensure_collection(client)
+            store = "local"
         _db = client
     return _db
 

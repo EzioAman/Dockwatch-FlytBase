@@ -100,3 +100,16 @@ def test_partial_video_is_told_to_the_model(mem, monkeypatch):
     sent = scripted_model(monkeypatch, [answer("done")])
     agent.ask(VID, [{"role": "user", "content": "x"}], {"analysed": 30, "total": 30, "missing": []})
     assert "Only" not in sent[0][0]["content"]  # complete video: no partial warning
+
+
+def test_falls_back_to_local_store_when_cloud_is_unreachable(monkeypatch, tmp_path):
+    real = memory.QdrantClient
+
+    def client(**kw):
+        if "url" in kw:
+            raise memory.ResponseHandlingException(ConnectionError("reset"))
+        return real(location=":memory:")
+    monkeypatch.setattr(memory, "QdrantClient", client)
+    monkeypatch.setattr(memory, "_db", None)
+    monkeypatch.setenv("QDRANT_URL", "https://cloud.example")
+    assert memory.db().collection_exists(memory.COLLECTION) and memory.store == "local"

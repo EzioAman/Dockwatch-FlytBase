@@ -8,7 +8,9 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
-import { RateLimited, analyzeFrame, askAgent, getClip, mmss, siteClock, type Camera, type ChatMessage, type ClipInfo, type Coverage, type FrameAnalysis, type Label } from "./api"
+import { ToastStack, type Toast } from "./ToastStack"
+import "./ToastStack.css"
+import { RateLimited, analyzeFrame, askAgent, getClip, groqCooldown, mmss, siteClock, type Camera, type ChatMessage, type ClipInfo, type Coverage, type FrameAnalysis, type Label } from "./api"
 
 // Leaflet reads window on import, so the map renders only in the browser.
 const MapView = dynamic(() => import("./MapView").then((m) => m.MapView), { ssr: false, loading: () => <div className="h-full w-full bg-card" /> })
@@ -32,7 +34,9 @@ interface Frame {
 }
 
 // Sample frames from the uploaded video in the browser and send each one to the backend, in order.
-function useFrameIndex(src: string | null, clip: ClipInfo | null) {
+function useFrameIndex(src: string | null, clip: ClipInfo | null, notify: (t: Omit<Toast, "id">) => void) {
+  const notifyRef = useRef(notify)
+  useEffect(() => { notifyRef.current = notify })
   const [run, setRun] = useState<{ src: string | null; videoId: string; frames: Frame[]; total: number }>({ src: null, videoId: "", frames: [], total: 0 })
   useEffect(() => {
     if (!src) return
@@ -52,7 +56,8 @@ function useFrameIndex(src: string | null, clip: ClipInfo | null) {
       const step = Math.max(5, v.duration / MAX_FRAMES)
       const times = Array.from({ length: Math.floor(v.duration / step) + 1 }, (_, i) => +(i * step).toFixed(1)).filter((t) => t < v.duration)
       setRun({ src, videoId, frames: [], total: times.length })
-      let last = 0, previous: string | null = null
+      let last = 0, previous: string | null = null, onFallback = false
+      const say = (t: Omit<Toast, "id">) => notifyRef.current(t)
       for (const t of times) {
         try {
           await seek(t)
@@ -61,11 +66,31 @@ function useFrameIndex(src: string | null, clip: ClipInfo | null) {
           for (let attempt = 0; ; attempt++) {
             await sleep(Math.max(0, last + MIN_GAP_MS - Date.now()), signal)
             last = Date.now()
+            // warn as soon as the backend starts skipping Groq, not when the slower fallback reply arrives
+            const check = async () => {
+              const cooldown = await groqCooldown()
+              if (cooldown > 0 && !onFallback) {
+                onFallback = true
+                say({ kind: "warning", title: "Groq is rate limited", body: `OpenRouter for ~${Math.ceil(cooldown / 60)} min (slower)` })
+              }
+            }
+            await check()
+            const poll = setInterval(check, 2000)
             try {
-              const { analysis, stored, model } = await analyzeFrame(videoId, t, image, previous, clip, signal)
+              let res: Awaited<ReturnType<typeof analyzeFrame>>
+              try { res = await analyzeFrame(videoId, t, image, previous, clip, signal) } finally { clearInterval(poll) }
+              const { analysis, stored, model } = res
+              const fallback = model.startsWith("openrouter/")
+              if (fallback && !onFallback) say({ kind: "warning", title: "Groq is rate limited", body: `Switched to ${model.slice(11)}` })
+              if (!fallback && onFallback) say({ kind: "success", title: "Back on Groq", body: "The rate limit has cleared." })
+              onFallback = fallback
               update(t, { status: "done", analysis, stored, model }); previous = analysis.description; break
             }
-            catch (e) { if (!(e instanceof RateLimited) || attempt >= 2) throw e; await sleep(15000, signal) }
+            catch (e) {
+              if (!(e instanceof RateLimited) || attempt >= 2) throw e
+              say({ kind: "error", title: "Both providers are rate limited", body: "Retrying this frame in 15 s." })
+              await sleep(15000, signal)
+            }
           }
         } catch (e) {
           if (signal.aborted) return
@@ -183,10 +208,13 @@ export function Dashboard() {
   const [to, setTo] = useState("")
   const videoRef = useRef<HTMLVideoElement>(null)
   const clip = upload?.clip ?? null
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const toastId = useRef(0)
+  const notify = (t: Omit<Toast, "id">) => setToasts((ts) => [{ ...t, id: toastId.current++ }, ...ts].slice(0, 3))
   const [manual, setManual] = useState<Camera | null>(null)
   const camera = clip?.camera ?? manual
   const shown = (v: number | null, unit: string) => (v === null ? "not given" : `${v}${unit}`)
-  const { frames, total, videoId } = useFrameIndex(upload && upload.clip !== undefined ? upload.url : null, clip)
+  const { frames, total, videoId } = useFrameIndex(upload && upload.clip !== undefined ? upload.url : null, clip, notify)
   const at = (s: number) => (clip ? `${siteClock(clip.start, s).hms} (${mmss(s)})` : mmss(s))
 
   const done = frames.filter((f) => f.status === "done")
@@ -356,6 +384,7 @@ export function Dashboard() {
           {upload && total > frames.length && <div className="grid aspect-video place-items-center rounded-md border border-dashed text-xs text-muted-foreground">Capturing</div>}
         </div>
       </ScrollArea>
+      <ToastStack toasts={toasts} onDismiss={(id) => setToasts((ts) => ts.filter((t) => t.id !== id))} />
     </div>
   )
 }

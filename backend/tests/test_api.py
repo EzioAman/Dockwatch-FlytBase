@@ -90,6 +90,15 @@ def test_analyse_drops_zero_confidence_placeholders(monkeypatch):
     assert [o.description for o in analysis.objects] == ["pickup at the gate"] and model == "openrouter/x"
 
 
+def test_analyse_accepts_fenced_json_and_rejects_garbage(monkeypatch):
+    reply = {"content": "```json\n" + FAKE.model_dump_json() + "\n```"}
+    monkeypatch.setattr(api.llm, "complete", lambda kind, **kw: (reply, "openrouter/x"))
+    assert api.analyse(JPEG)[0] == FAKE
+    reply["content"] = "I see a car"
+    r = client.post("/analyze", json={"video_id": VID, "t": 0, "image": JPEG})
+    assert r.status_code == 502 and "openrouter/x" in r.json()["detail"]
+
+
 def test_rate_limit_is_429_only_when_every_provider_is_limited(monkeypatch):
     def limited(*a, **kw):
         raise api.llm.ProviderError(429, "OpenRouter error 429")

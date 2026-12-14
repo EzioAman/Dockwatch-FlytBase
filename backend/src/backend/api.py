@@ -8,7 +8,7 @@ from typing import Literal
 from dotenv import find_dotenv, load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend import agent, llm, memory, telemetry
 
@@ -116,7 +116,12 @@ def analyse(image_data_url: str, previous: str | None = None) -> tuple[FrameAnal
         response_format={"type": "json_schema", "json_schema": {
             "name": "frame_analysis", "strict": True, "schema": FrameAnalysis.model_json_schema()}},
     )
-    analysis = FrameAnalysis.model_validate_json(msg["content"] or "")
+    # some free fallback models wrap the JSON in ```json fences despite the schema
+    raw = (msg["content"] or "").strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+    try:
+        analysis = FrameAnalysis.model_validate_json(raw)
+    except ValidationError as e:
+        raise llm.ProviderError(502, f"{model} returned output that does not match the frame schema") from e
     # some fallback models list placeholder entries ("0 people") at confidence 0; they are not detections
     analysis.objects = [o for o in analysis.objects if o.confidence > 0]
     return analysis, model
@@ -125,7 +130,8 @@ def analyse(image_data_url: str, previous: str | None = None) -> tuple[FrameAnal
 @app.get("/health")
 def health() -> dict:
     return {"ok": True, "vision": VISION_MODEL, "text": os.getenv("MODEL_NAME"),
-            "fallback": os.getenv("OPENROUTER_MODEL_NAME") if os.getenv("OPENROUTER_API_KEY") else None}
+            "fallback": os.getenv("OPENROUTER_MODEL_NAME") if os.getenv("OPENROUTER_API_KEY") else None,
+            "groq_cooldown_s": llm.cooldown_s(), "memory": memory.store}
 
 
 @app.post("/analyze")

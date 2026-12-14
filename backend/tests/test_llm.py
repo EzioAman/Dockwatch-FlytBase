@@ -29,6 +29,7 @@ def fake_openrouter(monkeypatch, status, body, calls):
 
 @pytest.fixture(autouse=True)
 def env(monkeypatch):
+    monkeypatch.setattr(llm, "_groq_blocked_until", 0.0)
     monkeypatch.setenv("VISION_MODEL", "qwen/vision")
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("OPENROUTER_MODEL_NAME", "openrouter/free")
@@ -66,3 +67,17 @@ def test_both_rate_limited_reports_429(monkeypatch):
     with pytest.raises(llm.ProviderError) as e:
         llm.complete("text", messages=[])
     assert e.value.status == 429
+
+
+def test_after_a_groq_429_groq_is_skipped_until_retry_after(monkeypatch):
+    calls, groq_calls = [], []
+    err = APIStatusError("limited", response=httpx.Response(429, headers={"retry-after": "30"}, request=httpx.Request("POST", "https://x")), body=None)
+    def create(**kw):
+        groq_calls.append(1); raise err
+    monkeypatch.setattr(llm, "groq", lambda: NS(chat=NS(completions=NS(create=create))))
+    fake_openrouter(monkeypatch, 200, {"model": "m", "choices": [{"message": {"content": "hi"}}]}, calls)
+    llm.complete("vision", messages=[]); llm.complete("vision", messages=[])
+    assert len(groq_calls) == 1 and len(calls) == 2
+    monkeypatch.setattr(llm.time, "monotonic", lambda: 10**9)  # cooldown over: Groq is tried again
+    llm.complete("vision", messages=[])
+    assert len(groq_calls) == 2

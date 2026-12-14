@@ -39,3 +39,6 @@ yarn-error.log*
 
 # MEVA test footage (CC BY 4.0); provenance and checksums are in dataset/README.md
 dataset/videos/
+
+# local Qdrant fallback store (frame memory when the cloud cluster is unreachable)
+backend/.qdrant-local/
