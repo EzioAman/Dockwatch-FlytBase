@@ -99,7 +99,7 @@ def test_partial_video_is_told_to_the_model(mem, monkeypatch):
     assert "Only 4 of 30" in system and "0:40, 1:15" in system and "only part of the video" in system
     sent = scripted_model(monkeypatch, [answer("done")])
     agent.ask(VID, [{"role": "user", "content": "x"}], {"analysed": 30, "total": 30, "missing": []})
-    assert "Only" not in sent[0][0]["content"]  # complete video: no partial warning
+    assert "sampled frames have been analysed" not in sent[0][0]["content"]  # complete video: no partial warning
 
 
 def test_falls_back_to_local_store_when_cloud_is_unreachable(monkeypatch, tmp_path):

@@ -2,6 +2,7 @@
 
 import base64
 import os
+import time
 from datetime import datetime
 from typing import Literal
 
@@ -10,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend import agent, llm, memory, telemetry
+from backend import agent, llm, memory, query, telemetry
 
 load_dotenv(find_dotenv(usecwd=True))
 
@@ -49,6 +50,18 @@ class FrameIn(BaseModel):
     previous: str | None = Field(None, max_length=1000, description="Description of the previous sampled frame")
     clock: datetime | None = Field(None, description="Site time of this frame, when the clip's start time is known")
     camera_id: str | None = Field(None, pattern=telemetry.CAMERA_ID)
+    # sent when the browser saw motion: the sampled frame just before this one, so the model can tell what moved
+    before_image: str | None = Field(None, description="JPEG data URL of the frame a few seconds earlier")
+    before_gap: float | None = Field(None, gt=0, le=60, description="Seconds between before_image and image")
+
+
+class CachedFrameIn(BaseModel):
+    """A frame the browser already analysed earlier (its local cache), re-saved to memory without a model call."""
+    video_id: str = Field(pattern=VIDEO_ID)
+    t: float = Field(ge=0)
+    analysis: FrameAnalysis
+    clock: datetime | None = None
+    camera_id: str | None = Field(None, pattern=telemetry.CAMERA_ID)
 
 
 class FrameOut(BaseModel):
@@ -83,7 +96,8 @@ class ChatOut(BaseModel):
 
 
 SYSTEM = (
-    "You analyse a single frame from a security drone's camera flying over a property. "
+    "You analyse a single frame from a docked security drone's fixed camera watching one property; the camera does not move. "
+    "Describe the view as it is (only call it aerial or overhead if the camera clearly looks straight down). "
     "Describe only what is visible in this frame; do not guess what happened before or after. "
     "List the people and vehicles you can see. Group similar objects in the same area into one entry with a "
     "count (e.g. 12 people on the beach is one entry, count 12); use at most 10 entries. Give a colour only when it is clearly visible, and "
@@ -91,7 +105,11 @@ SYSTEM = (
     "Set suspicious to true only when something visible needs a security person's attention, and say why. "
     "description is exactly one sentence. reason is null when suspicious is false. "
     "You may be told what the previous frame showed; use it only to say something is the same as before "
-    "(e.g. 'the same grey car is still at the kerb') or has changed. Never report anything not visible now."
+    "(e.g. 'the same grey car is still at the kerb') or has changed. Never report anything not visible now. "
+    "You may also get an earlier image from the same camera a few seconds before the current one, because motion "
+    "was detected. Use it only to say what moved: say in the description and the object's description which "
+    "vehicle or person is moving and where (e.g. 'a maroon car is driving from left to right along the road'), "
+    "or that something arrived or left. List only objects visible in the current (last) image."
 )
 
 app = FastAPI(title="Drone security analyst")
@@ -101,15 +119,20 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["content-type"],
 )
-def analyse(image_data_url: str, previous: str | None = None) -> tuple[FrameAnalysis, str]:
+def analyse(image_data_url: str, previous: str | None = None, before: str | None = None,
+            gap: float | None = None) -> tuple[FrameAnalysis, str]:
     note = f"Previous frame showed: {previous}\n\n" if previous else ""
+    earlier = [{"type": "text", "text": f"Earlier image, {gap or 3:g} s before (motion detected since):"},
+               {"type": "image_url", "image_url": {"url": before}},
+               {"type": "text", "text": "Current image:"}] if before else []
     msg, model = llm.complete(
         "vision",
         temperature=0,
         messages=[
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": [
-                {"type": "text", "text": note + "Analyse this frame."},
+                {"type": "text", "text": note + "Analyse the current frame."},
+                *earlier,
                 {"type": "image_url", "image_url": {"url": image_data_url}},
             ]},
         ],
@@ -136,28 +159,46 @@ def health() -> dict:
 
 @app.post("/analyze")
 def analyze(frame: FrameIn) -> FrameOut:
+    check_jpeg(frame.image)
+    if frame.before_image is not None:
+        check_jpeg(frame.before_image)
+    try:
+        start = time.monotonic()
+        analysis, model = analyse(frame.image, frame.previous, frame.before_image, frame.before_gap)
+    except llm.ProviderError as e:
+        raise model_error(e)
+    analysed = time.monotonic()
+    stored = store(frame, analysis)
+    print(f"analyze {frame.video_id}@{frame.t}: model {analysed - start:.1f}s via {model}, memory {time.monotonic() - analysed:.1f}s")
+    return FrameOut(t=frame.t, analysis=analysis, stored=stored, model=model)
+
+
+def check_jpeg(image: str) -> None:
     # trust boundary: only small base64 JPEGs get forwarded to the model
-    if not frame.image.startswith(DATA_URL_PREFIX):
+    if not image.startswith(DATA_URL_PREFIX):
         raise HTTPException(422, "image must be a base64 JPEG data URL")
     try:
-        raw = base64.b64decode(frame.image[len(DATA_URL_PREFIX):], validate=True)
+        raw = base64.b64decode(image[len(DATA_URL_PREFIX):], validate=True)
     except ValueError:
         raise HTTPException(422, "image is not valid base64")
     if len(raw) > MAX_IMAGE_BYTES:
         raise HTTPException(413, f"image is larger than {MAX_IMAGE_BYTES} bytes")
-    try:
-        analysis, model = analyse(frame.image, frame.previous)
-    except llm.ProviderError as e:
-        raise model_error(e)
+
+
+def store(frame: FrameIn | CachedFrameIn, analysis: FrameAnalysis) -> bool:
     try:
         camera = telemetry.camera_telemetry(frame.camera_id) if frame.camera_id else None
         clock = frame.clock.isoformat() if frame.clock else None
         memory.remember(frame.video_id, frame.t, analysis.model_dump(), clock=clock, camera=camera)
-        stored = True
+        return True
     except Exception as e:  # keep the paid-for analysis even if the memory store is down
         print(f"memory store failed for {frame.video_id}@{frame.t}: {e!r}")
-        stored = False
-    return FrameOut(t=frame.t, analysis=analysis, stored=stored, model=model)
+        return False
+
+
+@app.post("/remember")
+def remember(frame: CachedFrameIn) -> dict:
+    return {"stored": store(frame, frame.analysis)}
 
 
 @app.get("/clip")
@@ -170,9 +211,12 @@ def clip(name: str) -> dict | None:
 def chat(req: ChatIn) -> ChatOut:
     try:
         cov = req.coverage.model_dump() if req.coverage else None
-        return ChatOut(**agent.ask(req.video_id, [m.model_dump() for m in req.messages], cov))
-    except llm.ProviderError as e:
-        raise model_error(e)
+        try:
+            return ChatOut(**agent.ask(req.video_id, [m.model_dump() for m in req.messages], cov))
+        except llm.ProviderError as e:
+            # every model provider failed: answer basic questions straight from the index instead
+            print(f"agent unavailable ({e}); answering from the index")
+            return ChatOut(**query.answer(req.video_id, req.messages[-1].content), model="index (no LLM)")
     except memory.UNAVAILABLE as e:
         print(f"memory search failed: {e!r}")
         raise HTTPException(503, "Frame memory (Qdrant) is unreachable, so the agent cannot look anything up")

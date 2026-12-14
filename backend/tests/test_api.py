@@ -39,7 +39,7 @@ def test_schema_meets_groq_strict_rules():
 
 def test_analyze_returns_frame_stores_it_and_passes_previous(monkeypatch, stored):
     seen = []
-    monkeypatch.setattr(api, "analyse", lambda image, previous: (seen.append(previous), (FAKE, "groq/test"))[1])
+    monkeypatch.setattr(api, "analyse", lambda image, previous, *a: (seen.append(previous), (FAKE, "groq/test"))[1])
     r = client.post("/analyze", json={"video_id": VID, "t": 12.5, "image": JPEG, "previous": "an empty gate"})
     assert r.status_code == 200
     assert r.json() == {"t": 12.5, "analysis": FAKE.model_dump(), "stored": True, "model": "groq/test"}
@@ -51,7 +51,7 @@ def test_analyze_keeps_result_when_memory_is_down(monkeypatch):
     def down(*a):
         raise ConnectionError("qdrant down")
 
-    monkeypatch.setattr(api, "analyse", lambda image, previous: (FAKE, "groq/test"))
+    monkeypatch.setattr(api, "analyse", lambda image, previous, *a: (FAKE, "groq/test"))
     monkeypatch.setattr(api.memory, "remember", down)
     r = client.post("/analyze", json={"video_id": VID, "t": 0, "image": JPEG})
     assert r.status_code == 200 and r.json()["stored"] is False
@@ -120,7 +120,7 @@ def test_chat_validates_and_returns_agent_answer(monkeypatch):
 
 def test_analyze_stores_clock_and_real_camera_telemetry(monkeypatch, stored):
     calls = []
-    monkeypatch.setattr(api, "analyse", lambda image, previous: (FAKE, "groq/test"))
+    monkeypatch.setattr(api, "analyse", lambda image, previous, *a: (FAKE, "groq/test"))
     monkeypatch.setattr(api.memory, "remember", lambda *a, **kw: calls.append(kw))
     r = client.post("/analyze", json={"video_id": VID, "t": 20, "image": JPEG, "clock": "2018-03-15T14:55:27-04:00", "camera_id": "G436"})
     assert r.status_code == 200
@@ -138,3 +138,33 @@ def test_clip_info_from_meva_name_only():
     assert client.get("/clip", params={"name": "my_phone_video.mp4"}).json() is None
     unknown = client.get("/clip", params={"name": "2018-03-15.14-55-07.15-00-07.school.G999.mp4"}).json()
     assert unknown["start"] and unknown["camera"] is None  # time known, no calibration: no position invented
+
+
+def test_remember_restores_a_cached_frame_without_a_model_call(monkeypatch, stored):
+    monkeypatch.setattr(api, "analyse", lambda *a: (_ for _ in ()).throw(AssertionError("no model call")))
+    r = client.post("/remember", json={"video_id": VID, "t": 30, "analysis": FAKE.model_dump()})
+    assert r.json() == {"stored": True} and stored == [(VID, 30.0, FAKE.model_dump())]
+    bad = {**FAKE.model_dump(), "extra": "x"}  # cached data comes from the browser: same strict schema as the model's
+    assert client.post("/remember", json={"video_id": VID, "t": 30, "analysis": bad}).status_code == 422
+
+
+def test_chat_answers_from_the_index_when_every_model_is_limited(monkeypatch):
+    def limited(*a):
+        raise api.llm.ProviderError(429, "OpenRouter error 429")
+    monkeypatch.setattr(api.agent, "ask", limited)
+    monkeypatch.setattr(api.query, "answer", lambda vid, q: {"answer": f"index:{q}", "frames": [1.0]})
+    r = client.post("/chat", json={"video_id": VID, "messages": [{"role": "user", "content": "show trucks"}]})
+    assert r.json() == {"answer": "index:show trucks", "frames": [1.0], "model": "index (no LLM)"}
+
+
+def test_motion_frame_sends_the_earlier_image_before_the_current_one(monkeypatch, stored):
+    sent = []
+    monkeypatch.setattr(api.llm, "complete", lambda kind, **kw: (sent.append(kw["messages"][1]["content"]),
+                                                                  ({"content": FAKE.model_dump_json()}, "groq/test"))[1])
+    earlier = "data:image/jpeg;base64," + base64.b64encode(b"earlier").decode()
+    r = client.post("/analyze", json={"video_id": VID, "t": 30, "image": JPEG, "before_image": earlier, "before_gap": 3})
+    assert r.status_code == 200
+    urls = [p["image_url"]["url"] for p in sent[0] if p["type"] == "image_url"]
+    assert urls == [earlier, JPEG] and "3 s before" in str(sent[0])
+    bad = client.post("/analyze", json={"video_id": VID, "t": 30, "image": JPEG, "before_image": "http://evil/x.jpg"})
+    assert bad.status_code == 422  # the earlier image passes the same JPEG checks

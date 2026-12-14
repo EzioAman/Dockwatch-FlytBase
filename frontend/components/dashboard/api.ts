@@ -63,12 +63,23 @@ export function siteClock(start: string, t: number) {
 }
 
 // previous: the last frame's description, so the model can say what stayed the same
-export const analyzeFrame = (videoId: string, t: number, image: string, previous: string | null, clip: ClipInfo | null, signal: AbortSignal) =>
+// before: on motion, the frame a few seconds earlier, so the model can say what moved
+export const analyzeFrame = (videoId: string, t: number, image: string, previous: string | null, clip: ClipInfo | null, signal: AbortSignal,
+  before: { image: string; gap: number } | null = null) =>
   post<{ analysis: FrameAnalysis; stored: boolean; model: string }>("/analyze", {
     video_id: videoId, t, image, previous,
     clock: clip ? siteClock(clip.start, t).iso : null,
     camera_id: clip?.camera?.id ?? null,
+    before_image: before?.image ?? null, before_gap: before?.gap ?? null,
   }, signal)
+
+// re-save a frame analysed earlier (browser cache) to the agent's memory, without a model call
+export const rememberFrame = (videoId: string, t: number, analysis: FrameAnalysis, clip: ClipInfo | null) =>
+  post<{ stored: boolean }>("/remember", {
+    video_id: videoId, t, analysis,
+    clock: clip ? siteClock(clip.start, t).iso : null,
+    camera_id: clip?.camera?.id ?? null,
+  })
 
 export interface ChatMessage { role: "user" | "assistant"; content: string }
 

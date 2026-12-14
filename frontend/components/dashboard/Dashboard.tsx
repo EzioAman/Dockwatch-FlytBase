@@ -10,7 +10,8 @@ import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { ToastStack, type Toast } from "./ToastStack"
 import "./ToastStack.css"
-import { RateLimited, analyzeFrame, askAgent, getClip, groqCooldown, mmss, siteClock, type Camera, type ChatMessage, type ClipInfo, type Coverage, type FrameAnalysis, type Label } from "./api"
+import { MIN_SEND_GAP_S, MOTION_STEP_S, cacheKey, changed, pixels, readCache, writeCache, type VideoCache } from "./frameCache"
+import { RateLimited, analyzeFrame, askAgent, getClip, groqCooldown, rememberFrame, mmss, siteClock, type Camera, type ChatMessage, type ClipInfo, type Coverage, type FrameAnalysis, type Label } from "./api"
 
 // Leaflet reads window on import, so the map renders only in the browser.
 const MapView = dynamic(() => import("./MapView").then((m) => m.MapView), { ssr: false, loading: () => <div className="h-full w-full bg-card" /> })
@@ -27,6 +28,7 @@ interface Frame {
   t: number
   thumb: string
   status: "analysing" | "done" | "error"
+  motion?: boolean // sent because it differed from the frame a few seconds before
   analysis?: FrameAnalysis
   stored?: boolean // saved to the agent's memory
   model?: string // provider/model that analysed it
@@ -34,13 +36,18 @@ interface Frame {
 }
 
 // Sample frames from the uploaded video in the browser and send each one to the backend, in order.
-function useFrameIndex(src: string | null, clip: ClipInfo | null, notify: (t: Omit<Toast, "id">) => void) {
+function useFrameIndex(src: string | null, key: string | null, clip: ClipInfo | null, motionOnly: boolean, notify: (t: Omit<Toast, "id">) => void) {
   const notifyRef = useRef(notify)
   useEffect(() => { notifyRef.current = notify })
-  const [run, setRun] = useState<{ src: string | null; videoId: string; frames: Frame[]; total: number }>({ src: null, videoId: "", frames: [], total: 0 })
+  // checked: sampled frames looked at so far (in motion mode most are never sent); total: frames that will be sampled
+  const [run, setRun] = useState<{ src: string | null; videoId: string; frames: Frame[]; total: number; checked: number }>({ src: null, videoId: "", frames: [], total: 0, checked: 0 })
   useEffect(() => {
-    if (!src) return
-    const ctl = new AbortController(), signal = ctl.signal, videoId = crypto.randomUUID()
+    if (!src || !key) return
+    // a file seen before keeps its video id and earlier results, so it costs no model calls again; each mode has its own sample times
+    const store = `${key}:${motionOnly ? "motion" : "all"}`
+    const cache: VideoCache = readCache(store) ?? { videoId: crypto.randomUUID(), frames: {} }
+    const ctl = new AbortController(), signal = ctl.signal, videoId = cache.videoId
+    const save = (t: number, entry: VideoCache["frames"][string]) => { cache.frames[t] = entry; writeCache(store, cache) }
     const v = document.createElement("video")
     v.muted = true; v.preload = "auto"; v.src = src
     const seek = (s: number) => new Promise<void>((ok, fail) => { v.onseeked = () => ok(); v.onerror = () => fail(new Error("Video could not be decoded")); v.currentTime = s })
@@ -53,16 +60,32 @@ function useFrameIndex(src: string | null, clip: ClipInfo | null, notify: (t: Om
     const update = (t: number, patch: Partial<Frame>) => setRun((r) => r.src !== src ? r : { ...r, frames: r.frames.map((f) => (f.t === t ? { ...f, ...patch } : f)) })
 
     v.onloadedmetadata = async () => {
-      const step = Math.max(5, v.duration / MAX_FRAMES)
+      const step = motionOnly ? MOTION_STEP_S : Math.max(5, v.duration / MAX_FRAMES)
       const times = Array.from({ length: Math.floor(v.duration / step) + 1 }, (_, i) => +(i * step).toFixed(1)).filter((t) => t < v.duration)
-      setRun({ src, videoId, frames: [], total: times.length })
+      setRun({ src, videoId, frames: [], total: times.length, checked: 0 })
       let last = 0, previous: string | null = null, onFallback = false
+      let prevPx: Uint8ClampedArray | null = null, prevImage: string | null = null, prevT = 0, sentT = -Infinity
       const say = (t: Omit<Toast, "id">) => notifyRef.current(t)
       for (const t of times) {
         try {
           await seek(t)
-          const thumb = grab(320, 0.7), image = grab(960, 0.8)
-          setRun((r) => r.src !== src ? r : { ...r, frames: [...r.frames, { t, thumb, status: "analysing" }] })
+          const image = grab(960, 0.8), px = pixels(v)
+          // motion mode: send a frame only when it differs from the one 3 s before, at most once per MIN_SEND_GAP_S
+          const moved = prevPx !== null && changed(prevPx, px)
+          const before = moved ? { image: prevImage!, gap: +(t - prevT).toFixed(1) } : null
+          prevPx = px; prevImage = image; prevT = t
+          setRun((r) => r.src !== src ? r : { ...r, checked: r.checked + 1 })
+          const hit = cache.frames[t]
+          const send = hit ? !("skipped" in hit) : !motionOnly || t === times[0] || (moved && t - sentT >= MIN_SEND_GAP_S)
+          if (!send) { if (!hit) save(t, { skipped: sentT }); continue }
+          sentT = t
+          const thumb = grab(320, 0.7)
+          setRun((r) => r.src !== src ? r : { ...r, frames: [...r.frames, { t, thumb, status: "analysing", motion: moved && motionOnly }] })
+          if (hit && !("skipped" in hit)) {
+            const { stored } = await rememberFrame(videoId, t, hit.analysis, clip)
+            update(t, { status: "done", analysis: hit.analysis, stored, model: `${hit.model} (cached)` })
+            previous = hit.analysis.description; continue
+          }
           for (let attempt = 0; ; attempt++) {
             await sleep(Math.max(0, last + MIN_GAP_MS - Date.now()), signal)
             last = Date.now()
@@ -78,13 +101,14 @@ function useFrameIndex(src: string | null, clip: ClipInfo | null, notify: (t: Om
             const poll = setInterval(check, 2000)
             try {
               let res: Awaited<ReturnType<typeof analyzeFrame>>
-              try { res = await analyzeFrame(videoId, t, image, previous, clip, signal) } finally { clearInterval(poll) }
+              try { res = await analyzeFrame(videoId, t, image, previous, clip, signal, motionOnly ? before : null) } finally { clearInterval(poll) }
               const { analysis, stored, model } = res
               const fallback = model.startsWith("openrouter/")
               if (fallback && !onFallback) say({ kind: "warning", title: "Groq is rate limited", body: `Switched to ${model.slice(11)}` })
               if (!fallback && onFallback) say({ kind: "success", title: "Back on Groq", body: "The rate limit has cleared." })
               onFallback = fallback
-              update(t, { status: "done", analysis, stored, model }); previous = analysis.description; break
+              update(t, { status: "done", analysis, stored, model }); previous = analysis.description
+              save(t, { analysis, model }); break
             }
             catch (e) {
               if (!(e instanceof RateLimited) || attempt >= 2) throw e
@@ -99,19 +123,21 @@ function useFrameIndex(src: string | null, clip: ClipInfo | null, notify: (t: Om
       }
     }
     return () => { ctl.abort(); v.removeAttribute("src"); v.load() }
-  }, [src, clip])
-  return run.src === src ? run : { src, videoId: "", frames: [] as Frame[], total: 0 }
+  }, [src, key, clip, motionOnly])
+  return run.src === src ? run : { src, videoId: "", frames: [] as Frame[], total: 0, checked: 0 }
 }
 
 type Turn = ChatMessage & { frames?: number[]; model?: string }
 
-// Groq is the primary provider; OpenRouter answers only when Groq is rate limited, so call that out.
-function ModelTag({ model }: { model?: string }) {
-  if (!model) return null
-  const fallback = model.startsWith("openrouter/")
-  return <span className={cn("block text-[11px]", fallback ? "text-[hsl(var(--warn))]" : "text-muted-foreground")}>
-    {fallback ? `Groq rate limited, switched to ${model}` : `via ${model}`}
-  </span>
+// Groq is the primary provider. Shown only where the provider changed from the previous frame or answer.
+const provider = (m?: string) => m?.split("/")[0]
+function ModelTag({ model, previous }: { model?: string; previous?: string }) {
+  if (!model || provider(model) === provider(previous ?? "groq/")) return null
+  const p = provider(model)
+  const [text, warn] = p === "openrouter" ? [`Groq rate limited, switched to ${model}`, true]
+    : p === "groq" ? [`Back on ${model}`, false]
+    : [`Answered from the frame index without an AI model`, true]
+  return <span className={cn("block text-[11px]", warn ? "text-[hsl(var(--warn))]" : "text-muted-foreground")}>{text}</span>
 }
 
 // For videos with no camera data: the user may enter what they know. Lat and long are needed to place it; the rest is optional.
@@ -173,7 +199,7 @@ function Chat({ videoId, coverage, onSeek }: { videoId: string; coverage: Covera
           <div key={i} className={cn("leading-snug", m.role === "user" ? "text-muted-foreground" : "")}>
             <span className="sr-only">{m.role === "user" ? "You:" : "Agent:"}</span>
             <p className="whitespace-pre-wrap">{m.content}</p>
-            <ModelTag model={m.model} />
+            <ModelTag model={m.model} previous={turns.slice(0, i).findLast((x) => x.model)?.model} />
             {m.frames && m.frames.length > 0 && (
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {m.frames.map((t) => <Button key={t} size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => onSeek(t)}>{mmss(t)}</Button>)}
@@ -200,10 +226,11 @@ function Chat({ videoId, coverage, onSeek }: { videoId: string; coverage: Covera
 
 export function Dashboard() {
   // clip: start time and camera, known only for MEVA-named files; undefined while it is being looked up
-  const [upload, setUpload] = useState<{ url: string; name: string; clip?: ClipInfo | null } | null>(null)
+  const [upload, setUpload] = useState<{ url: string; name: string; key: string; clip?: ClipInfo | null } | null>(null)
   const [t, setT] = useState(0)
   const [filter, setFilter] = useState<Set<Label>>(new Set())
   const [flaggedOnly, setFlaggedOnly] = useState(false)
+  const [skipUnchanged, setSkipUnchanged] = useState(true)
   const [from, setFrom] = useState("")
   const [to, setTo] = useState("")
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -214,7 +241,7 @@ export function Dashboard() {
   const [manual, setManual] = useState<Camera | null>(null)
   const camera = clip?.camera ?? manual
   const shown = (v: number | null, unit: string) => (v === null ? "not given" : `${v}${unit}`)
-  const { frames, total, videoId } = useFrameIndex(upload && upload.clip !== undefined ? upload.url : null, clip, notify)
+  const { frames, total, checked, videoId } = useFrameIndex(upload && upload.clip !== undefined ? upload.url : null, upload?.key ?? null, clip, skipUnchanged, notify)
   const at = (s: number) => (clip ? `${siteClock(clip.start, s).hms} (${mmss(s)})` : mmss(s))
 
   const done = frames.filter((f) => f.status === "done")
@@ -229,7 +256,7 @@ export function Dashboard() {
     return [...filter].every((l) => f.analysis?.objects.some((o) => o.category === l))
   })
   const seek = (s: number) => { setT(s); if (videoRef.current) videoRef.current.currentTime = s }
-  const busy = frames.some((f) => f.status === "analysing") || (total > 0 && frames.length < total)
+  const busy = frames.some((f) => f.status === "analysing") || (total > 0 && checked < total)
 
   const uploadButton = (
     <Button size="sm" asChild>
@@ -239,7 +266,7 @@ export function Dashboard() {
           const f = e.target.files?.[0]
           if (f) {
             if (upload) URL.revokeObjectURL(upload.url)
-            const next = { url: URL.createObjectURL(f), name: f.name }
+            const next = { url: URL.createObjectURL(f), name: f.name, key: cacheKey(f) }
             setUpload(next); setT(0); setManual(null)
             getClip(f.name).catch(() => null).then((c) => setUpload((u) => (u?.url === next.url ? { ...u, clip: c } : u)))
           }
@@ -254,7 +281,9 @@ export function Dashboard() {
       <header className="col-span-3 flex items-center gap-6 border-b bg-card px-4">
         <span className="font-semibold">Dockwatch</span>
         <span className="text-muted-foreground" aria-live="polite">
-          {!upload ? "No video loaded" : total === 0 ? "Reading video" : busy ? `Analysing frame ${Math.min(frames.length, total)} of ${total}` : `Indexed ${done.length} of ${total} frames`}
+          {!upload ? "No video loaded" : total === 0 ? "Reading video" : skipUnchanged
+            ? `${busy ? "Watching" : "Watched"} ${checked} of ${total} frames (every ${MOTION_STEP_S} s), ${frames.length} sent to the model on motion`
+            : busy ? `Analysing frame ${Math.min(frames.length, total)} of ${total}` : `Indexed ${done.length} of ${total} frames`}
         </span>
         <div className="ml-auto">{uploadButton}</div>
       </header>
@@ -281,6 +310,9 @@ export function Dashboard() {
               <Input value={to} onChange={(e) => setTo(e.target.value)} placeholder="To m:ss" aria-label="To time (m:ss)" className="h-7" />
             </div>
             <label className="flex items-center gap-2 text-muted-foreground"><Switch checked={flaggedOnly} onCheckedChange={setFlaggedOnly} /> Flagged only</label>
+            <label className="flex items-center gap-2 text-muted-foreground" title="Watches a frame every 3 s in the browser and sends one to the model only when something moved. Far fewer calls; a small or slow change can be missed.">
+              <Switch checked={skipUnchanged} onCheckedChange={setSkipUnchanged} /> Send only frames with motion (experimental)
+            </label>
             <p className="text-xs text-muted-foreground">{rows.length} of {frames.length} frames</p>
           </div>
         )}
@@ -290,11 +322,11 @@ export function Dashboard() {
               <button onClick={() => seek(f.t)} className={cn("flex w-full overflow-hidden rounded-md border bg-card text-left hover:bg-secondary", Math.abs(f.t - t) < 1 && "border-primary")}>
                 <span className={cn("w-1 shrink-0", f.analysis?.suspicious ? "bg-destructive" : f.status === "error" ? "bg-[hsl(var(--warn))]" : "bg-transparent")} />
                 <span className="flex-1 space-y-1 px-3 py-2.5">
-                  <span className="flex justify-between text-xs text-muted-foreground"><span>{at(f.t)}</span><span>{f.status === "analysing" ? "Analysing" : f.status === "error" ? "Failed" : ""}</span></span>
+                  <span className="flex justify-between text-xs text-muted-foreground"><span>{at(f.t)}</span><span>{f.status === "analysing" ? "Analysing" : f.status === "error" ? "Failed" : f.motion ? "Motion" : ""}</span></span>
                   {f.analysis && <span className="block leading-snug">{f.analysis.description}</span>}
                   {f.analysis?.suspicious && f.analysis.reason && <span className="block text-xs text-destructive">{f.analysis.reason}</span>}
                   {f.error && <span className="block text-xs text-[hsl(var(--warn))]">{f.error}</span>}
-                  <ModelTag model={f.model} />
+                  <ModelTag model={f.model} previous={frames.slice(0, frames.indexOf(f)).findLast((x) => x.model)?.model} />
                   {f.stored === false && <span className="block text-xs text-[hsl(var(--warn))]">Not saved to memory, so the agent cannot use this frame</span>}
                   {f.analysis && f.analysis.objects.length > 0 && (
                     <span className="flex flex-wrap gap-1">
@@ -360,7 +392,8 @@ export function Dashboard() {
           <>
             <h2 className="px-4 pb-2 pt-5 font-semibold">Ask the agent</h2>
             <Chat key={videoId} videoId={videoId} onSeek={seek} coverage={{
-              analysed: frames.filter((f) => f.stored).length, total,
+              // a frame not sent (no motion) counts as covered: it looked the same as one the agent has
+              analysed: checked - frames.filter((f) => !f.stored).length, total,
               missing: frames.filter((f) => !f.stored).map((f) => f.t).slice(0, 60),
             }} />
           </>
@@ -368,7 +401,7 @@ export function Dashboard() {
 
         <div className="flex items-baseline justify-between px-4 pb-2 pt-5">
           <h2 className="font-semibold">Captured frames</h2>
-          {total > 0 && <span className="text-xs text-muted-foreground">{frames.length} of {total} captured</span>}
+          {total > 0 && <span className="text-xs text-muted-foreground">{skipUnchanged ? `${frames.length} sent` : `${frames.length} of ${total} captured`}</span>}
         </div>
         <div className="grid grid-cols-2 gap-3 px-4 pb-5">
           {frames.map((f) => (
@@ -381,7 +414,7 @@ export function Dashboard() {
               <span className="mt-1 block text-xs text-muted-foreground">{at(f.t)}</span>
             </button>
           ))}
-          {upload && total > frames.length && <div className="grid aspect-video place-items-center rounded-md border border-dashed text-xs text-muted-foreground">Capturing</div>}
+          {upload && checked < total && <div className="grid aspect-video place-items-center rounded-md border border-dashed text-xs text-muted-foreground">Capturing</div>}
         </div>
       </ScrollArea>
       <ToastStack toasts={toasts} onDismiss={(id) => setToasts((ts) => ts.filter((t) => t.id !== id))} />
