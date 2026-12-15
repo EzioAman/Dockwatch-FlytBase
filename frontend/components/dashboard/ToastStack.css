@@ -1,5 +1,6 @@
 /* Written here: the supplied snippet imports ToastStack.css but did not include it. Uses the app's theme tokens. */
-.tst { position: fixed; right: 20px; bottom: 20px; z-index: 1000; }
+/* bottom centre: bottom-right covered the agent chat's input and Send button */
+.tst { position: fixed; left: 50%; translate: -50% 0; bottom: 20px; z-index: 1000; }
 .tst-toast {
   position: absolute; left: 0; right: 0; top: 0; transform-origin: top center;
   display: flex; align-items: center; gap: 10px; padding: 0 10px 0 14px;

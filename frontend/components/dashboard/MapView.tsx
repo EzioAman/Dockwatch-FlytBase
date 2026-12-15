@@ -27,7 +27,10 @@ export function MapView({ camera }: { camera: Camera | null }) {
       attribution: "Imagery Esri, Maxar, Earthstar Geographics",
     }).addTo(m)
     map.current = m
-    return () => { m.remove(); map.current = null }
+    // Leaflet only watches window resizes; the column can also be resized by dragging
+    const ro = new ResizeObserver(() => m.invalidateSize())
+    ro.observe(el.current)
+    return () => { ro.disconnect(); m.remove(); map.current = null }
   }, [])
 
   useEffect(() => {
@@ -37,10 +40,10 @@ export function MapView({ camera }: { camera: Camera | null }) {
     // the view cone needs both heading and field of view
     const cone = h !== null && fov !== null ? L.polygon(
       [[lat, lon], ...Array.from({ length: 9 }, (_, i) => offset(lat, lon, h - fov / 2 + (fov * i) / 8, VIEW_RANGE_M))],
-      { color: "hsl(220 84% 56%)", weight: 1, fillOpacity: 0.2 },
+      { color: "hsl(205 70% 56%)", weight: 1, fillOpacity: 0.2 },
     ).addTo(m) : null
-    const pin = L.circleMarker([lat, lon], { radius: 7, color: "#fff", weight: 2, fillColor: "hsl(220 84% 56%)", fillOpacity: 1 })
-      .bindTooltip(`Camera ${camera.id}`, { permanent: true, direction: "right", className: "zone-label" })
+    const pin = L.circleMarker([lat, lon], { radius: 7, color: "#fff", weight: 2, fillColor: "hsl(205 70% 56%)", fillOpacity: 1 })
+      .bindTooltip(`Drone ${camera.id}`, { permanent: true, direction: "right", className: "zone-label" })
       .addTo(m)
     m.setView(h !== null ? offset(lat, lon, h, VIEW_RANGE_M / 2) : [lat, lon], 18)
     return () => { cone?.remove(); pin.remove() }

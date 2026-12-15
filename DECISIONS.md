@@ -1,306 +1,209 @@
-# DECISIONS.md: Drone Security Analyst Agent
+# Decisions: Dockwatch, a drone security analyst agent
 
-Deadline: **Wed 16 Dec 2026, 11:00 IST**. Graders open the deployed link, read the report and watch the video. They do not read the code.
-Mark each choice with `[x]`. Anything marked ⚠ is unverified and must be checked before you lock it.
+This file records every design choice we made for the FlytBase "Agentic AI Engineer" assignment, with a short reason for each and the trade-off it costs us. It is written for a reader who has not seen the code.
+
+**How to read it.** Each decision has a number (D1, D2, …), a status, the choice, why we made it, and what it costs. *Accepted* means it is in the build today. *Replaced* decisions stay in the file, marked with what replaced them, so the reasoning is not lost. Numbers are measurements from this project unless marked otherwise.
+
+**The brief in one line (from the assignment PDF).** A docked drone watches a property. The agent takes in telemetry and video, recognises objects and activity, keeps them for later reference, raises alerts, indexes frames so they can be queried by time or object, and answers follow-up questions. Graders open a deployed link, read a report and watch a 5 to 8 minute video. Deadline: Wed 16 Dec 2026, 11:00 IST.
 
 ---
 
-## 0. Versions checked on 2026-12-14
+## At a glance
 
-| Tool | On your machine | Latest | Note |
-|---|---|---|---|
-| Python | 3.15.0 | — | **onnxruntime 1.32 has no 3.15 wheel** (wheels stop at 3.14). torch 2.15, pyarrow 26 and fastapi support 3.15. |
-| uv | 0.13.9 | — | Already installed. |
-| Node | 26.13.1 | LTS 26.15.0 | OK. |
-| pnpm | **not installed** | 12.29.0 | Install with `npm i -g pnpm`. ⚠ Not checked whether corepack still ships with Node 26. |
-| npm | 11.20.0 | — | Works if you skip pnpm. |
-| ffmpeg | **not installed** | — | Only needed if you cut frames with ffmpeg; OpenCV can do it instead. |
-| Docker | **not installed** | — | Only needed if the host requires it. |
-| GPU | RTX 3050 Laptop, 4 GB | — | Enough for small YOLO models locally. Free hosts usually have no GPU (⚠ check the chosen host). |
-
-| Package | Latest | Requires Python |
+| # | Decision | Status |
 |---|---|---|
-| fastapi | 0.168.0 | ≥3.11 |
-| uvicorn | 0.56.0 | ≥3.11 |
-| pydantic | 2.14.4 | ≥3.10 |
-| ultralytics | 8.4.238 | ≥3.8 |
-| torch | 2.15.0 | wheels 3.11–3.15 |
-| opencv-python-headless | 5.1.0.95 | abi3 |
-| lancedb | 0.42.1 | ≥3.11 |
-| chromadb | 1.5.9 | ≥3.9 |
-| anthropic / openai / google-genai | 2.20.0 / 3.68.0 / 3.9.0 | ≥3.10 / ≥3.10 / ≥3.11 |
-| pytest | 9.2.0 | ≥3.10 |
-| vite / react / next | 8.4.3 / 19.3.1 / 16.5.1 | — |
-| tailwindcss / typescript | 4.3.5 / 7.0.2 | — |
-
-**Recommended Python: 3.14** (`uv python pin 3.14`). It is the newest version every package above ships wheels for. Use 3.15 only if you choose no onnxruntime.
-
----
-
-## 1. Problems we will hit, and their fixes
-
-| # | Problem | Fix |
-|---|---|---|
-| P1 | Two days, and the report and video carry as much weight as the build. | Freeze scope early. Leave about 40% of the time for the report and video. |
-| P2 | It must be a **deployed** link, but vision models need a GPU and free hosts have none. | Run detection offline on your laptop and ship the results (JSON/DB) with the app. Make only the LLM calls live. See D2. |
-| P3 | The PDF asks for *simulated* frames ("Frame 1: blue truck at gate"), yet grading checks that frames are "described meaningfully". | Pick text-only, a real video, or both (D1). |
-| P4 | Loitering, entered-twice and midnight rules need **context over time**, not single frames. | Keep track state (object id, first and last seen, zone, count) and run the rules over that state, not per frame. |
-| P5 | Recognising "a blue Ford F150" means colour and make. YOLO only says "truck". | Have a VLM caption the frame, or define the make and colour in the simulated text. See D3. |
-| P6 | "Midnight" needs timestamps, and real clips are usually daytime. | Telemetry is simulated anyway, so assign each frame a timestamp from the telemetry stream. State this in the report. |
-| P7 | Frame index queryable "by time or by object". | Use a SQL table (`frame_id, ts, location, objects, description`). Add vector search only if D5 says so. |
-| P8 | Follow-up questions ("what objects were in the video?") | An LLM over the index: tool calls to the query functions, or stuffing a small index into the prompt. See D6. |
-| P9 | Must use AI to generate at least one component, and the report must say so specifically. | Keep a running `AI_LOG.md` with each prompt, what came out, and what you changed. Record the screen for the 20% process part of the video. |
-| P10 | LLM API key in a public deployment | Keep the key server-side, rate-limit or cap the Q&A, and set a spend limit with the provider. |
-| P11 | Licence of the drone footage | Use clips whose licence page you checked (see §3) and credit them in the report. |
-| P12 | The link must stay up while they review, and free tiers may sleep or cold-start. | ⚠ Check the host's sleep policy. Make the first page load fast; precomputed data helps. |
-| P13 | Tests: "truck logged correctly", "alert raised at midnight" | pytest on the rules engine and the index, using simulated frames. These need no model, so they run fast. |
+| D1 | Real security-camera video (MEVA), not text-only frames | Accepted |
+| D2 | Simulated docked-drone telemetry, held at a real MEVA camera's calibration | Accepted |
+| D3 | Two models in the pipeline: YOLO + tracker measures, a vision model describes and judges | Accepted |
+| D4 | YOLO gets the larger say: the 70/30 vote on every event | Accepted |
+| D5 | The vision model trusts the detector unless it can point to the mistake | Accepted |
+| D6 | Look at the video every 3 s, send a frame only when something moved | Accepted (experimental switch, on by default) |
+| D7 | One frame in flight at a time | Accepted |
+| D8 | Speed: warm start, short waits, newest video wins | Accepted |
+| D9 | Real-Time mode: skip YOLO entirely | Accepted (experimental switch, off by default) |
+| D10 | Alerts: tracker rules plus the vision model's own judgement, no fixed list | Accepted |
+| D11 | Frame index in Qdrant with local embeddings | Accepted |
+| D12 | A LangGraph agent with two tools, and no server-side chat memory | Accepted |
+| D13 | Groq first, OpenRouter as fallback; Gemini removed | Accepted |
+| D14 | Public-endpoint safety limits | Accepted |
+| D15 | Stack: Python 3.14 + FastAPI, Next.js dashboard | Accepted |
+| D16 | Hosting | **Open** |
 
 ---
 
-## 2. Stack choices (with tradeoffs)
+## Data
 
-### Backend: Python 3.14 + uv (recommended)
-- **uv**: already installed, fast, lockfile (`uv.lock`). Alternative: pip + venv, which has no lockfile. Recommend uv.
-- **FastAPI**: serves the JSON API and the Q&A endpoint. Alternative: **Streamlit**, a single Python app with the UI included and no separate frontend, which is the fastest to build but harder to make look good. Alternative: Gradio, similar.
-- **Storage: SQLite (standard library)** for the frame index and events. Covers time and object queries with plain SQL. Add LanceDB or Chroma only for semantic search ("show anything suspicious near the gate").
-- **Vision (if a real video is used):** Ultralytics YOLO for detection and tracking (`model.track`), plus a VLM for captions. ⚠ Ultralytics is AGPL-3.0, which is fine for a non-commercial assignment prototype but worth one line in the report.
-- **Tests: pytest.**
+### D1. Real security-camera video, not text-only frames — Accepted
+- **Choice:** two 5-minute clips from the MEVA dataset (Kitware Inc. and IARPA, CC BY 4.0), filmed by fixed security cameras at the Muscatatuck training site, Indiana, in March 2018. G328 is a quiet parking lot; G436 is a busy kerb with a pickup and a U-turn. A clip of a bear filmed by a home security camera is used as an extra night-time test; its source and licence are not recorded yet, so record them before showing it.
+- **Why:** the PDF allows simulated text frames, but grading asks that frames are "described meaningfully". Real video lets a vision model describe what is actually there.
+- **Cost:** real video needs real models, which brings rate limits and speed problems (D6–D9). Credit MEVA in the report and the video.
+- **Not used:** MEVA's example videos, which have the answers drawn on them. Full provenance and checksums are in `dataset/README.md`.
 
-### Frontend (only if Streamlit is not chosen): Vite + React + TS + Tailwind, via pnpm
-- **Vite + React**: a static build that deploys anywhere. Recommended over **Next.js**, which needs a Node host or SSR you don't need.
-- **pnpm vs npm**: pnpm is faster and stricter, but you must install it first. npm is already there. Small difference for one app.
-- **Tailwind 4**: fast styling. Alternative: shadcn/ui on top for ready-made components.
-- ⚠ TypeScript 7 is new. Check that Vite 8's template works with it before locking. If not, pin TS 5.x.
-
-### LLM / VLM provider: your decision (D4)
-Claude, OpenAI or Gemini all do captions, summaries and Q&A. I have not compared current prices or free tiers, so ⚠ check them yourself.
-
-### Hosting: your decision (D7)
-I have **not verified** current free tiers. Candidates to check: Hugging Face Spaces (supports Streamlit/Gradio/Docker), Render, Railway, Fly.io, Vercel/Netlify (frontend only) + a separate backend.
+### D2. Simulated docked-drone telemetry, held at a real MEVA camera's calibration — Accepted
+- **Choice:** position, height, heading, tilt and field of view are computed from MEVA's camera calibration files (KRTD), not invented. G328: 39.050499, -85.528535, 5.9 m up, facing 152°, view 67.5°. The site time is the start time in the file name (UTC-4) plus seconds into the video.
+- **Why:** the brief asks for telemetry; real numbers can be checked. They match the camera arrows on MEVA's site-map PDF and the view cone drawn on the satellite map.
+- **Cost:** MEVA has no drone flight logs for these clips. The setup is a docked drone holding station over the property: its telemetry (position, altitude, heading, tilt, field of view) is simulated, held at a real MEVA camera's calibration, and the dashboard labels it "Simulated telemetry". Say this plainly.
 
 ---
 
-## 3. References
+## The pipeline
 
-**Drone footage**
-- VisDrone, real drone video of people and vehicles. The HF mirror says CC BY-NC-SA 3.0, while a Roboflow mirror says CC BY 4.0, so ⚠ confirm on the official repo: https://github.com/VisDrone/VisDrone-Dataset
-- Free stock clips, each with its own licence (not CC0) ⚠ check each clip: Coverr https://coverr.co/stock-video-footage/outdoor-parking-lot · Mixkit https://mixkit.co/free-stock-video/aerial/ · Pixabay videos.
-- Not found or checked: Okutama-Action, Pexels drone clips.
+### D3. YOLO + tracker measures, the vision model describes and judges — Accepted
+```
+Video ─┬─> YOLO26s + ByteTrack, whole video, 5 frames/s ──> events: arrived, left, got in/out, loitering, animal, after hours
+       │                                                                 │ (each event voted on, D4)
+       └─> browser looks every 3 s, sends a frame on motion (D6) ──> /analyze:
+             detector objects at that moment ─> vision model: colour, what each is doing, anything the
+             detector can't see (animals, fire, smoke) with a box, and a "suspicious" judgement
+             ─> frame index (Qdrant, D11) ──────────────────────────> chat agent (D12) reads both
+```
+- **Why:** the vision model alone could not be trusted with counts or timing. It re-counted the same parked row differently in every frame and repeated its last description. A detector plus a tracker gives each object an ID (car#14) and exact times; the vision model adds what a detector cannot say: colour, what someone is doing, and whether it matters.
+- **Option rejected:** letting the vision model carry object IDs between frames. It only sees frames sent on motion, at least 9 s apart, so it would have to guess that a car now is the car from 9 s ago, and it misses short actions in between.
+- **Measured:** YOLO26s at 5 frames/s took 195 s for G328 and 181 s for G436 (5 minutes each) on this laptop's CPU. YOLO26n was 2.7x faster but missed the cyclist; 3 frames/s lost the start of a fast car.
+- **Cost:** about 3 minutes of CPU per 5-minute clip, and the ultralytics licence is AGPL-3.0. Very distant people are missed, and overlapping people split into extra IDs (three walkers became five).
 
-**Chosen test footage: MEVA dataset (decided 2026-12-14)**
-- What it is: real fixed security-camera video of a site with people and vehicles. The collection is "Multiview Extended Video with Activities" (MEVA) by Kitware Inc. and IARPA, filmed at the Muscatatuck Urban Training Complex (MUTC) in Butlerville, Indiana, in March 2018.
-- Licence: **CC BY 4.0**. Credit "MEVA dataset, Kitware Inc. and IARPA, CC BY 4.0" in the report and the video.
-  - Licence file: https://mevadata.org/resources/MEVA-data-license.txt (linked from the AWS listing; not opened directly)
-  - The licence is stated in the paper: https://arxiv.org/abs/2012.00914
-  - NIST hosts the licence text: https://actev.nist.gov/uassets/15
-- Dataset page: https://registry.opendata.aws/mevadata/. The public bucket `s3://mevadata-public-01/` needs no AWS account.
-- **Raw clips used** (5 min each, 1920x1080 at 30 fps, `.avi`):
-  - Pickup clip: https://mevadata-public-01.s3.amazonaws.com/drops-123-r13/2018-03-15/15/2018-03-15.14-55-07.15-00-07.hospital.G436.r13.avi. People wait at the kerb, a grey car pulls up at about 3:20, and other cars arrive and leave. MEVA's own labelled examples cut from this recording are "vehicle picks up person" and "vehicle U-turn".
-  - Parking clip: https://mevadata-public-01.s3.amazonaws.com/drops-123-r13/2018-03-07/12/2018-03-07.11-55-01.12-00-01.school.G328.r13.avi. Seven parked cars that never move, one cyclist and two pedestrians. Use it as a quiet "nothing happened" check.
-- **Conversion:** both clips were converted to browser-playable MP4 using the ffmpeg bundled in `imageio-ffmpeg`: `-vf scale=960:-2 -c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -an -movflags +faststart`. They are stored in `dataset/videos/`, which git ignores; full provenance, checksums and a script that recomputes the camera numbers are in `dataset/README.md`. The files keep their MEVA names, because the app reads the start time and camera from the file name.
-- **Do not use** MEVA's `examples/videos/*.mp4`. They have the activity labels drawn onto the video, so the model would just read the answer.
-- **Site map PDF:** https://mevadata-public-01.s3.amazonaws.com/phase2-known-facility-site-map.pdf. It shows camera locations (approximate) and the areas each camera covers: G436 is "PTZ / stationary" and covers roads 1-3; G328 is "fixed" and covers parking 2 and 3 and the carport.
-- **Camera calibration (real telemetry):** https://gitlab.kitware.com/meva/meva-data-repo/-/tree/master/metadata/camera-models/krtd
-  - These are KRTD files (intrinsics K, rotation R, translation T, distortion D) in east-north-up metres. The origin is lat 39.04977294, lon -85.52924953, 205 m above the WGS84 ellipsoid (from the krtd README, which matches `s3://mevadata-public-01/mutc-3d-model/README.txt`).
-  - The clip-to-calibration mapping comes from `metadata/meva-clip-camera-and-time-table.txt`:
-    - G436 clip uses `2018-03-05.18-10-00.18-15-00.hospital.G436.krtd`
-    - G328 clip uses `2018-03-05.13-25-01.13-30-01.school.G328.krtd`
-  - Copies are in `backend/src/backend/cameras/`.
-  - Computed by `backend/src/backend/telemetry.py`:
-    - G436: 39.048601, -85.529009, 13.3 m up, facing 350°, tilt -8.9°, field of view 28.7°
-    - G328: 39.050499, -85.528535, 5.9 m up, facing 152°, field of view 67.5°
-  - Both match the camera arrows in the site-map PDF.
-- **Time:** file-name times are MUTC local time, **UTC-4** (stated in `metadata/gps/README.md`; GPX logs are in UTC). Site clock = start time in the file name + video seconds.
-- **What MEVA does not give us:** drone telemetry for these clips. The cameras are fixed, so their telemetry is real but static, and the fixed camera stands in for a docked drone hovering in place. MEVA also has drone video (`uav-drop-01`, 45 clips, 27.8 GB, two DJI Inspire-1 v2 drones), but its readme mentions no GPS or flight log. It is not downloaded.
-- Not used yet: GPS logs carried by the actors (`metadata/gps/`, one fix every 10 s), which track people, not cameras.
+### D4. YOLO gets the larger say: the 70/30 vote — Accepted
+- **Choice:** every tracker event gets a score = 0.7 × YOLO's vote + 0.3 × the vision model's vote, and is shown at 0.75 or more.
+  - YOLO's vote is 1 for every track it kept (mean confidence ≥ 0.35).
+  - The vision model's vote is the average of its votes across frames: its own confidence when it sees the object, 0 when it rejects it. Until it has looked, it is assumed to agree.
+  - In practice an event shows the moment the tracker finds it, and is hidden only if the vision model rejects the object.
+- **Why YOLO gets the larger say:**
+  - **Accuracy:** YOLO measures every 0.2 s; the vision model sees a few still frames. Measurement should outrank a description.
+  - **Speed:** waiting for the vision model before showing an event took minutes on the free tier (D13). With YOLO leading, events appear as fast as tracking runs.
+  - **The vision model still has a veto:** it catches detector mistakes it can point to (D5).
+- **How we got here (replaced versions):**
+  1. *Both must agree, with YOLO's raw confidence:* 0.7 × confidence + 0.3 × vision vote ≥ 0.6. It held back 27 of 29 events on G328, and hid a real car (car#20) because far cars score about 0.30 on raw confidence.
+  2. *Cutoff lowered to 0.5:* car#20 still scored 0.48 and stayed hidden.
+  3. *Current version:* a kept track counts as a full YOLO vote.
+- **Cost:** a detector mistake the vision model does not notice still shows. The vision model only votes on frames that were sent, so an object seen only between sent frames is never checked.
 
-**FlytBase UI (no official design files found; only docs and marketing pages)**
-- Multi-View Dashboard, three panels (fleet status left, live video bottom, 3D map right): https://docs.flytbase.com/in-flight-modules/how-to-manage-your-flight-operations/multi-view-dashboard
-- Cockpit 3.0, single drone, with Split/Video/Map modes and dock status: https://docs.flytbase.com/in-flight-modules/how-to-manage-your-flight-operations/cockpit-3-0
-- Platform page with screenshots: https://www.flytbase.com/platform
-- **Ask:** if you have FlytBase screenshots or a design reference, send them. Otherwise I'd use the 3-panel layout described above as the reference.
+### D4b. YOLO input size 960, not 640 — Accepted
+- **Choice:** YOLO runs at 960 pixels (`IMGSZ = 960`).
+- **Why:** at 640 it found 5–6 of about 16 people on the hospital clip (most are 10–40 px tall); at 960 it found 11–12, with no false detections seen.
+- **Cost:** about 1.7 times the time. Measured on 3 frames of one clip only.
 
-**Chosen UI reference (user, 2026-12-14):** a dark, 4-column command view: incident/flight list → map → media playback + gallery → report/alerts panel. The drone labels read "SkydioX10", so it looks like Skydio's DFR Command, but that isn't confirmed. Use it as inspiration only, **not a 1:1 copy**. Build it in the frontend phase.
-
-**Other drone-to-interface dashboards for inspiration**
-- DJI FlightHub 2: https://enterprise.dji.com/en/flighthub-2
-- Skydio Remote Ops: https://www.skydio.com/software/remote-ops
+### D5. The vision model trusts the detector unless it can point to the mistake — Accepted
+- **Choice:** the prompt says the detector measured these objects, so treat every entry as real. The model may mark one as not seen only when nothing is at its box or the box clearly holds a different kind of thing, and must then say what it really is. Small, far, dark or partly hidden is not a mistake.
+- **Why:** on the bear clip YOLO took a mailbox for a person; on G328 the vision model rejected none of 82 real people and cars. We want it to argue with the detector only with evidence.
+- **Replaced:** a hard-coded line ("a mailbox or post is not a person"), removed because rules must not be written for one test case.
+- **Also:** a rejected object is kept, marked "unconfirmed by the vision model", never deleted, because at night the vision model can miss a small, far person.
 
 ---
 
-## 4a. Answers so far (2026-12-14)
-- **D1:** a two-way video feed (the user's own idea; details to come).
-- **D2: Hybrid.** A precomputed demo video plus a capped live upload path (server key; BYOK optional).
-- **D4: Groq `qwen/qwen3.8-27b` as primary, OpenRouter as fallback.** Checked in Groq's docs on 2026-12-14:
-  - **Preview** model ("evaluation purposes only"); no deprecation date listed.
-  - Free-plan row reads 10 RPM, **100 RPD**, 8K TPM, 200K TPD. ⚠ The tab label wasn't confirmed; check it in the console.
-  - **Max 3 images per request**; each image = 2,048 input tokens; 20 MB limit for image URLs.
-  - Strict JSON schema is supported (`strict: true`; the docs contradict themselves once, so test a call). **Structured Outputs can't be combined with tool use or streaming**, so the VLM extraction call (strict schema) and the LangGraph agent (tools) must be separate calls.
-  - Effect: 100 RPD × 3 frames ≈ 300 frames/day. The live upload path needs a keyframe cap, and OpenRouter takes over on HTTP 429.
-- **D6: LangGraph** (the user already knows it).
-- **D5: SQLite + vector search.** Which vector store is still open (see D5b).
-- **D8: FastAPI + Vite/React/Tailwind.**
-- **D11: all four rules** (after hours, loitering, repeat vehicle, drone safety), **plus custom rules**. ⚠ Confirm whether "custom" means user-defined rules in the UI or just configurable thresholds.
-- **D7 question: can a VLM answer "show me all events with a blue truck" with history?** Not by itself. A VLM is stateless: it sees only what is sent in one call (Groq: at most 3 images). History lives in the **index**. The LangGraph agent fetches the matching events (SQL `object='truck' AND color='blue'`, or vector search on "blue truck") and the LLM writes the answer from them. So the index is required no matter which host is used.
-- **D5b: Qdrant Cloud** (cloud.qdrant.io; managed, runs on AWS). The free tier per Qdrant's docs: 1 node, 1 GB RAM, 0.5 vCPU, 4 GB disk, no card required. ⚠ **Free clusters are suspended after 1 week of inactivity and deleted after 4.** The review may take longer than a week, so you need a keep-alive ping or a paid cluster.
-  - Qdrant is **only the vector DB**, not the backend host. FastAPI + LangGraph still need a host (D7b).
-  - **Images as proof:** don't store image bytes in Qdrant. Keep each frame in file/object storage and put its URL in the Qdrant payload (`frame_id, ts, objects, image_url`), so every answer can show the frames it relied on.
-- **D9: pnpm**, which the user says is installed. ⚠ It wasn't found on PATH in Git Bash or PowerShell on 2026-12-14; check `pnpm --version` in your own terminal.
-- **D10: Python 3.14.**
-- **D7b: Hugging Face Spaces (Docker)** for the backend, with Vercel serving the frontend. ⚠ **Conflict found:** HF's docs list CPU Basic (2 vCPU, 16 GB) as free, sleeping after 48 h of inactivity. But the Hub overview says compute Spaces (Gradio/Docker) **require a paid plan**, and 2026 forum threads report quota errors on free Docker Spaces. Check by creating an empty Docker Space before building anything. Fallback: Render free (sleeps after 15 min, ~1 min to wake).
-- **D11: both.** The 4 rules have thresholds editable in the UI, and users can also write rules in plain English, which the LLM turns into a typed (Pydantic) rule that runs deterministically, so the tests stay reliable.
-- **D12: all three:** dashboard, one-sentence video summary, follow-up questions.
-- **D13: no image store.** Proof = video + timestamp. The demo video is a static file on Vercel; an uploaded video stays in the browser, frames are cut client-side and only those frames go to the backend. Uploaded results last for that session only.
-- **D14: Qdrant only.** Payload filters cover time and object queries, so there's no SQLite.
+## Speed
+
+### D6. Look every 3 s, send a frame only when something moved — Accepted (experimental switch, on by default)
+- **Choice:** the browser takes a smoothed 64×36 grey thumbnail every 3 s and compares it with the one from 3 s before. It sends the frame when at least 2 pixels changed by more than 40 brightness levels, no sooner than 9 s after the last send. The first frame is always sent. A sent frame carries the image from 3 s earlier, so the model can say what moved.
+- **Why:**
+  - **Speed and quota:** the free vision model answers about 2 frames a minute (D13). Sending every frame of a 5-minute video would take most of an hour.
+  - **Accuracy:** an earlier version sampled every 10 s and missed motion. A maroon car crossing G328 at 0:26–0:34 was caught in one frame, and the agent answered "no car crossed" because a single still cannot show motion. Comparing frames 3 s apart catches it, and the earlier image shows the direction.
+- **Measured on G328:** 10 frames sent out of 100 looks, at 0:00, 0:12, 0:21, 0:30, 0:39, 0:48, 3:03, 3:12, 4:03 and 4:12. That covers both cars, the walkers and the cyclist. On a still scene the thumbnail changes 0–1 pixels; the moving cars change 2–14.
+- **Cost:** movement smaller than 2 thumbnail pixels in 3 s is never sent (very small, distant or slow). Thresholds were tuned on two clips. Each send carries two images, so it uses more tokens. On the busy G436 clip, motion is constant and the 9 s spacing caps it at 34 sends per 5 minutes.
+
+### D7. One frame in flight at a time — Accepted
+- **Choice:** the browser sends the next frame only after the previous one is answered.
+- **Why:** each frame is sent with the previous frame's analysis as context, so it must be finished first. Sending two at once caused trouble in testing and was rolled back.
+- **Cost:** no parallel speed-up; the order of frames is always right.
+
+### D8. Speed fixes: warm start, short waits, newest video wins — Accepted
+- **YOLO warms up when the server starts**, so the first upload skips about 5 s of model loading. First frame after upload: 4.4–8.8 s in our tests.
+- **Frames take the Groq keys in turn:** frame 1 goes to key 1, frame 2 to key 2, frame 3 to key 3, frame 4 to key 1, and so on. A key that took a frame less than 5 s ago waits out the rest of the 5 s first. If that key is rate limited, the frame goes straight to OpenRouter. This spreads the per-account limits evenly. A third key answered a real frame in 1.3–2.5 s.
+- **The chat agent keeps the old rule:** the first Groq key that is not rate limited, a limit under 10 s is waited out (the free fallback took 13–125 s), then OpenRouter.
+- **NVIDIA's free API was tried and not used:** its vision model (Nemotron 3.5 Super VL) took 20–26 s a frame and missed the bear alert; Kimi returned "overloaded".
+- **The newest uploaded video wins:** a still-running tracking job from an earlier video is dropped. Before this fix, a leftover job made the next video wait 91.5 s per frame.
+- **Tracking publishes its events every 1 s of video**, so frames and the chat can use the part already tracked.
+- **More Groq keys** (each from another Groq account) multiply capacity. Groq's free limit is per account: about 1,000 output tokens a minute, and one frame answer uses about 500–650, so each account adds about 2 frames a minute.
+
+### D9. Real-Time mode: skip YOLO entirely — Accepted (experimental switch, off by default)
+- **Choice:** a switch that sends frames straight to the vision model, with no upload for tracking and no wait for the tracker.
+- **Why:** to show the speed ceiling of the vision model on its own, and to be honest about where the time goes.
+- **Measured:** the bear at 0:09 was found and flagged in 14.4 s (on the OpenRouter fallback; Groq was busy).
+- **Cost:** no tracker IDs, no events (arrived, left, loitering), less exact counts.
+- **Honest limit:** this is not real-time. The bottleneck is the free vision model, not YOLO. Real real-time needs a paid or local vision model.
 
 ---
 
-## 5. Review (2026-12-14)
+## Alerts
 
-**Locked stack**
-Python 3.14 + uv · FastAPI · LangGraph · Groq `qwen3.8-27b` (VLM, strict Pydantic schema), with OpenRouter as fallback · Qdrant Cloud free (vectors + payload index) · React + Vite + Tailwind via pnpm on Vercel · backend on HF Spaces (⚠) · pytest.
+### D10. Tracker rules plus the vision model's own judgement, no fixed list — Accepted
+- **Tracker events (rules on measured tracks):** arrived/entered, left/went out of view, got into a car (only if that car drives off within 120 s), got out of a car (only if it arrived within 120 s before), loitering (a person in view ≥ 60 s who moves less than 15% of the frame), an animal in view, and a person on site after hours (first seen between 22:00 and 05:00 site time, the PDF's "loitering at midnight" example; only for clips whose start time is known). Loitering, animals and after-hours people are alerts: their objects get a red box and a toast.
+- **Vision-model alerts:** the model flags a frame when what it sees, taken together, would need a security guard's attention: a hazard, an intrusion, a risk to a person, an animal or the property, or people, vehicles and animals interacting in a way that is not routine. It gives a reason in under 12 words and a box for anything the detector does not track (the bear, fire, smoke). The whole picture gets a red outline.
+- **Why no fixed list:** a real case can be anything. An earlier prompt listed fire, climbing, weapons and so on; it was replaced so the model judges by meaning.
+- **Night-time and "midnight" rules:** dropped by choice. The clips are daytime and the site clock comes from the file name.
+- **Measured:** on the bear clip at 0:09, the animal got a box and the frame was flagged "Animal moving through the property at night".
+- **Recommendations:** every flagged frame also carries a short recommended action (at most 160 characters), for example "Guard to check driveway and safely remove animal from property". It shows in the alert notification, the frame list and the agent's answer.
+- **Fix found on the way:** Qwen measures a box's height against the image width. Its boxes were corrected by the image's width-to-height ratio, which matched the tracker's boxes to within 0.01.
 
-**Problems the choices create, and the fixes**
-| # | Risk | Fix |
-|---|---|---|
-| R1 | HF free Docker Spaces may need PRO (see D7b). | Test-create a Space first; fall back to Render. |
-| R2 | Qdrant free cluster suspends after 1 week idle; review may take longer. | A daily GitHub Actions cron that runs one Qdrant query (the backend sleeps, so it can't ping). ⚠ Not confirmed that a read counts as activity. |
-| R3 | Groq model is Preview, 100 req/day, 3 images per call. | Precomputed demo; cap uploads (e.g. ≤ N keyframes); fall back to OpenRouter on 429. |
-| R4 | Strict Structured Outputs can't be combined with tool use on Groq. | Two LangGraph nodes: an *extract* node (VLM + strict schema) and an *agent* node (tools, no strict schema). |
-| R5 | **No YOLO means no object IDs across frames**, yet loitering and repeat-vehicle need "same person/vehicle". | Feed the previous frames' tracked-object list into each VLM call and have it return `track_id` in the schema; match on attributes (type + colour + zone) within a time window. Say in the report that this is approximate. |
-| R6 | **Embeddings not chosen yet**; Qdrant needs vectors. | See D15. |
-| R7 | Five services (Vercel, HF, Qdrant, Groq, OpenRouter) to set up in 2 days. | See D16: FastAPI could serve the React build itself, which removes Vercel and CORS. |
-| R8 | pnpm isn't on PATH in this session. | Run `pnpm --version` in your terminal; if it fails, `npm i -g pnpm`. |
-| R9 | D1 "two-way video feed" isn't explained yet. | Waiting on your explanation; it may change R5 and D2. |
+---
 
-**D1 idea (user, 2026-12-14): two-way flow**
-Upload video in the dashboard → frames go to the VLM → it returns statements with a confidence and a timestamp → these are stored in Qdrant → suspicious activity (rules) or a semantic search match → the LangGraph agent replies with timestamps plus the image or clip from frame x to frame y.
+## Memory and the agent
 
-Gaps in the idea that need handling:
-- **Confidence is self-reported by the VLM**, so it isn't calibrated. Use it for ranking, not as a probability, and say so in the report.
-- **x → y clips** need consecutive matching frames merged into one event (`start_ts, end_ts`). This is a small merge step after extraction.
-- **Same person or vehicle across frames:** see R5. Pass the last few frames' statements into the next VLM call.
-- **Sampling rate:** 100 req/day × 3 images. Pick an FPS (e.g. 1 frame every 1–2 s) and a maximum upload length.
+### D10b. Answer from memory when every model is rate limited — Accepted
+- **Choice:** `query.py` reads keywords from the question and runs the same filtered frame search the agent uses, with no LLM call.
+- **Why:** the chat still answers basic questions when Groq and OpenRouter are both rate limited.
+- **Cost:** keyword matching only; no reasoning across frames.
 
-**Bare minimum: each part of the PDF's problem statement mapped to a component**
-| PDF phrase | Component |
-|---|---|
-| "takes in telemetry (position, altitude)" | A simulated telemetry stream: `ts, lat/lon or zone, altitude` (plus battery for the safety rule) |
-| "and its video feed" | Frames sampled from the video at a fixed rate |
-| "makes sense of both as they arrive" | One loop in time order: frame + nearest telemetry (by `ts`) → process → next. Streaming, not a batch at the end. |
-| "recognise objects and activity" | VLM call → strict Pydantic `FrameAnalysis` (objects: type, colour, make; activity; zone; confidence) |
-| "entered twice today" | An object memory: match new sightings to earlier ones by attributes and count entries per day |
-| "keep them for later reference" | An index of events with timestamps, queryable by time or object (Qdrant payload) |
-| "raise alerts straight away" | Rules checked **inside the loop on every frame**, not afterwards. After hours plus loitering (same object in the same zone for more than N s). |
+### D11. Frame index in Qdrant with local embeddings — Accepted
+- **Choice:** every analysed frame is turned into a 384-number vector on the server (FastEmbed `BAAI/bge-small-en-v1.5`, no API) and stored in Qdrant with its time, site clock, object categories and the suspicious flag. It can be searched by meaning, time range, object category or flagged-only.
+- **Why:** the PDF asks for an index queryable by time or by object; vector search also lets "a grey car stopping at the kerb" find the right frame.
+- **Cost:** Qdrant Cloud was unreachable from the development machine, so the backend falls back to Qdrant on local disk with the same code. Analysed frames are also cached in the browser, so reloading a video makes no new model calls.
 
-Not in the bare minimum (extras or later): semantic search, LangGraph Q&A, plain-English rules, the dashboard, the summary, user uploads, YOLO.
-Still required by the PDF regardless: tests, a short spec, an architecture diagram, a deployed link, the report and the video.
+### D12. A LangGraph agent with two tools, and no server-side chat memory — Accepted
+- **Choice:** a LangGraph loop (model → tools → model) with two tools: `search_frames` (the frame index) and `list_events` (the tracker's log, after the vote). It must answer only from what the tools return, in a fixed format: one bold sentence, then at most 3 timed bullets. Only the frames the answer mentions are linked under it.
+- **Memory, and why there is no LangGraph `MemorySaver`:**
+  - **Conversation memory:** the browser sends the whole chat, up to 20 messages, with every question, so follow-ups work without server state.
+  - **Video memory:** the agent pulls it through its tools, from the frame index and the tracker log. That is what keeps context across the whole video.
+  - **Why not `MemorySaver`:** it would keep the same chat again in server memory, it is lost on restart, and it breaks with more than one server worker.
+- **Measured:** 10 of 11 chat eval questions passed on the 15 Dec run (the miss, "when did the person appear", was a re-tracked ID mismatch in the test setup); an earlier run passed 11 of 11 (`backend/evals/chat_eval.py`), including a follow-up, a time between frames, a nonexistent object, an off-topic question and a prompt-injection attempt.
+- **Cost:** while a video is still processing, answers cover only part of it; the agent says how far, and the dashboard shows a highlighted "still processing" notice.
 
-**D8 changed (user, 2026-12-14):** the frontend is **Next.js** (create-next-app 16.5.1), via pnpm.
-**LangGraph:** only for the Q&A / search agent. Ingestion (frame → VLM → match → rules → store) is plain Python functions.
-**Folders:** `frontend/` (Next.js), `backend/` (uv package: `src/backend/`, `tests/`), `data/` (demo video + simulated telemetry), DECISIONS.md at the root.
+---
 
-**Dashboard prototype (2026-12-14, scratchpad only, not in `frontend/` yet)**
-- Layout follows the user's reference: alerts/events/frames list on the left · **satellite map in the centre** · video at top right with **captured clips** below it · analyst panel on the far right.
-- **Map:** Leaflet 1.9.4 + Esri World Imagery tiles, no key. ⚠ Esri's terms for free use in Leaflet are unclear (one old forum answer says it needs an ArcGIS account), so check before deploying. The centre is Pune (18.5528, 73.8266) for now.
-- ~~**Demo clip:** Freeport Surfside Jetty County Park drone footage, Wikimedia Commons, CC BY 3.0~~. Removed with the mock data on 2026-12-14; replaced by MEVA footage (see §3, Chosen test footage).
-- The clip thumbnails are real frames captured in the browser from the video at each event's timestamp.
+## Models and providers
 
-**D7b:** postponed by the user. The backend host will be chosen later.
+### D13. Groq first, OpenRouter as fallback; Gemini removed — Accepted
+- **Choice:** vision `qwen/qwen3.8-27b` and the agent `openai/gpt-oss-120b`, both on Groq's free tier. On a Groq rate limit, the same request goes to OpenRouter's free models, tried in a fixed order (Gemma 4 31B, Nemotron 3.5 Super VL, Muse Ember).
+- **Why:** free, and Groq is fast (a frame in 4–9 s). Only one Groq model on this account takes images.
+- **Measured cost of "free":** about 2 frames a minute per Groq account; a frame via OpenRouter took 15–80 s. Free fallback models vary in quality, so their output is checked against the schema and retried once.
+- **Gemini, removed:** a one-line request got no answer in 120 s, and earlier calls returned "high demand" errors. It made the fallback slower, not faster.
+- **Key rotation:** Groq's limits are per account, so vision frames take the Groq keys in turn (GROQ_API_KEY, GROQ_API_KEY2, ...), and each key rests 5 s between frames to spread its load. If the key whose turn it is is rate limited, that frame goes straight to OpenRouter. The agent uses the first free key.
+- **Bug found:** the Groq SDK silently retried each rate-limited request with long waits before our fallback could react. Its retries are now off.
 
-**D17. YOLO** (decided 2026-12-14: A for now; YOLO later if time allows)
-- [x] A. VLM only (fewest moving parts; identity is approximate)
-- [ ] B. YOLO as a pre-filter + tracker, VLM for descriptions (stable IDs, fewer VLM calls; more setup, AGPL)
+---
 
-**D15. Embeddings for Qdrant** (decided 2026-12-14: A, fastembed 0.9.1 + BAAI/bge-small-en-v1.5, 384-d)
-- [x] A. Embed the VLM's text captions with a small local model in the backend (fastembed; needs onnxruntime, so Python 3.14). No API.
-- [ ] B. A hosted embedding API (provider and free tier to check).
-- [ ] C. Qdrant Cloud's built-in inference (⚠ not verified that it exists on the free tier).
+## Safety
 
-**D18. Q&A agent model** (decided 2026-12-14): `MODEL_NAME` (openai/gpt-oss-120b on Groq), tool calls via the plain groq SDK inside a LangGraph loop. It reads stored VLM records, not images.
+### D14. Public-endpoint safety limits — Accepted
+- API keys stay on the server, never in the browser or in logs.
+- Rate limits per minute: analyse 30, remember 300, track 10, chat 10.
+- Uploads: videos up to 200 MB and 15 minutes; frames must be JPEG; stored analyses are capped in size; video IDs must match a strict pattern, so no file paths can be smuggled in.
+- The vision model's votes are bounded to 0–1, and only names the tracker made are accepted.
+- The agent can only search the video it was asked about, and refuses questions about anything else.
 
-**D19. Cross-frame context** (decided 2026-12-14): each /analyze call gets the previous frame's description.
+---
 
-**D20. Rate-limit fallback** (decided 2026-12-14): every model call (vision and agent) goes to Groq first. Only when Groq returns 429 does the same request go to OpenRouter `OPENROUTER_MODEL_NAME` (`openrouter/free`, which routes each request to some free model; the model that actually answered is returned and shown). Other Groq errors do not fall back. The agent answers from whatever frames are already in memory; when the video is not fully analysed, it is told how many frames are missing and must say its answer covers only part of the video. Tradeoff: free fallback models vary per request, and one listed placeholder "0 people" entries at confidence 0, which are now dropped.
+## Stack and hosting
 
-**D16. Frontend hosting** (open)
-- [ ] A. Keep Vercel (frontend) + HF (backend)
-- [ ] B. Serve the React build from FastAPI on HF: one deploy, no CORS
-- **D3:** a VLM returns output in a strict Pydantic schema (validate, and retry on failure).
-- **D4:** open. The user has Claude **Pro**, which is a chat subscription and doesn't include API credits, so that rules out pay-per-token Claude. Look for free options and OpenRouter (findings below).
+### D15. Python 3.14 + FastAPI backend, Next.js dashboard — Accepted
+- **Backend:** Python 3.14 with uv, FastAPI, LangGraph, ultralytics 8.4.239 (YOLO26s, CPU), Qdrant, FastEmbed, pytest (69 tests). 3.14 because onnxruntime, which FastEmbed needs, had no wheels for 3.15.
+- **Frontend:** Next.js 16.5.1, React 19, Tailwind 4, shadcn, pnpm. Layout: frames on the left, satellite map in the centre, video and chat on the right; the map is Leaflet with Esri imagery.
+- **Why:** FastAPI and LangGraph were already familiar; a real dashboard is a brownie point in the PDF.
 
-### D2 tradeoffs
-| Option | Good | Bad |
-|---|---|---|
-| Precomputed only | Free, instant, never fails during review | A grader can't upload their own video |
-| Live VLM with a server key | Uploads work for anyone | Free caps are small. OpenRouter is ~50 req/day without credits (⚠ sources disagree). One video's keyframes can use that up. |
-| BYOK (the user brings their own key) | No cost to you | Graders likely won't have a key, so it can't be the **only** path |
-| Hybrid: precomputed demo + capped live upload (server key; BYOK optional) | The demo always works, and uploads still work | More code: an upload path and limits (length, keyframe count) |
+### D16. Hosting — Open
+- Needs: a backend host with about 2 GB of memory for CPU YOLO and the embedding model, one server worker (tracking jobs live in memory and frames are kept on local disk), the frontend's address allowed, and the API keys set as secrets.
+- Candidates noted but not decided: Hugging Face Spaces (Docker), Render, Railway, Fly.io; Vercel for the frontend. Free tiers and their sleep rules were not verified.
 
-### D4 findings (⚠ all third-party; check the providers' own pages before locking)
-- **OpenRouter:** one OpenAI-compatible API for many models, so you can switch models by changing the model ID and BYOK is easy. The free `:free` models (e.g. Gemma 4, Qwen 3.8, Nemotron VL) **rotate**. Limits: 20 req/min and 50/day, rising to 1,000/day after a one-time $10 credit purchase. Whether strict JSON schema works depends on the model.
-- **Gemini API free tier:** sources conflict on free image and video input. Google publishes no fixed free-tier figures.
-- **Groq:** lists vision models, but I couldn't confirm free-tier access or strict-schema support for them.
+---
 
-## 4. Decisions (mark one per question)
+## Known limits to state in the report
+- Free-tier rate limits make a 5-minute video take many minutes to analyse.
+- Night footage is harder: a mailbox was taken for a person.
+- The tracker's rules and the motion thresholds were tuned on two clips.
+- The drone's telemetry is simulated and constant (a docked drone holding station), taken from a real MEVA camera's calibration; the footage is from that camera, about 6 m up, not from a flying drone.
+- The ultralytics licence is AGPL-3.0.
 
-**D1. Video input**
-- [ ] A. Text-only simulated frames + telemetry (exactly what the PDF asks; fastest)
-- [ ] B. Real drone clip → frames → YOLO/VLM descriptions, with telemetry simulated (stronger for the 25% correctness and 30% innovation criteria; costs more time)
-- [ ] C. Both: simulated text drives the tests, a real clip drives the demo (recommended)
-
-**D2. Where vision runs**
-- [ ] A. Offline on your laptop (RTX 3050); deploy precomputed results, with only Q&A live (recommended, cheap and reliable)
-- [ ] B. Live in the deployed app via a VLM API on uploaded or chosen frames
-- [ ] C. Live YOLO on the host (needs a CPU-heavy or GPU host ⚠)
-
-**D3. Frame description method**
-- [ ] A. YOLO labels + rule-based sentences
-- [ ] B. VLM caption per frame (gets colour and make, e.g. "blue pickup")
-- [ ] C. YOLO for tracking + VLM caption on keyframes only (recommended if D1 is B or C)
-
-**D4. LLM/VLM provider**
-- [ ] A. Claude (Anthropic)
-- [ ] B. OpenAI
-- [ ] C. Gemini (Google)
-- [ ] D. A local or open model only (no API key, weaker quality)
-
-**D5. Index / search**
-- [ ] A. SQLite only: time and object queries (recommended minimum)
-- [ ] B. SQLite + vector search (LanceDB or Chroma) for natural-language search
-
-**D6. Agent / Q&A design**
-- [ ] A. Plain SDK tool calling: the LLM calls `query_by_time`, `query_by_object` and `list_alerts` (recommended, small and explainable)
-- [ ] B. LangChain / LangGraph (more to learn, more to explain)
-- [ ] C. Whole index pasted into the prompt (simplest; breaks at scale, so say so in the report)
-
-**D7. Hosting**
-- [ ] A. Hugging Face Spaces
-- [ ] B. Render / Railway / Fly.io
-- [ ] C. Vercel or Netlify (frontend) + a separate backend host
-- [ ] D. Other: ______
-
-**D8. UI**
-- [ ] A. Streamlit, all Python (fastest)
-- [ ] B. FastAPI + Vite/React/Tailwind, based on the FlytBase 3-panel layout (best looking, two codebases)
-- [ ] C. Gradio
-
-**D9. JS package manager (only if D8 = B)**
-- [ ] A. pnpm (install it first)
-- [ ] B. npm (already installed)
-
-**D10. Python version**
-- [ ] A. 3.14 (recommended; every checked package has wheels)
-- [ ] B. 3.15 (the one installed; no onnxruntime)
-
-**D11. Alert rules to ship (choose 2–4)**
-- [ ] Person in a zone after hours (e.g. 00:00–05:00)
-- [ ] Loitering: same person in the same zone for longer than N seconds
-- [ ] Repeat vehicle: the same vehicle entering more than N times a day
-- [ ] Unknown vehicle at a restricted zone
-- [ ] Safety: drone telemetry (low battery or altitude out of range)
-
-**D12. Brownie points to attempt**
-- [ ] Dashboard
-- [ ] One-sentence video summary
-- [ ] Follow-up questions
+## Sources
+- MEVA dataset: https://mevadata.org · AWS listing https://registry.opendata.aws/mevadata/ · paper https://arxiv.org/abs/2012.00914 (licence CC BY 4.0)
+- MEVA camera calibration: https://gitlab.kitware.com/meva/meva-data-repo/-/tree/master/metadata/camera-models/krtd
+- MEVA site map: https://mevadata-public-01.s3.amazonaws.com/phase2-known-facility-site-map.pdf
+- Decision-record format, adapted from Michael Nygard's ADRs (context, decision, status, consequences): https://www.martinfowler.com/bliki/ArchitectureDecisionRecord.html

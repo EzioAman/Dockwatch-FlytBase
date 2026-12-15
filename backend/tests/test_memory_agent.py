@@ -8,6 +8,7 @@ import pytest
 from qdrant_client import QdrantClient
 
 from backend import agent, memory
+from backend.schemas import LLMMessage
 
 VID, OTHER = "video-aaaa-0001", "video-bbbb-0002"
 
@@ -62,7 +63,7 @@ def scripted_model(monkeypatch, replies):
 
     def complete(kind, **kw):
         sent.append(kw["messages"])
-        return replies.pop(0), "test/model"
+        return LLMMessage.model_validate(replies.pop(0)), "test/model"
 
     monkeypatch.setattr(agent.llm, "complete", complete)
     return sent
@@ -80,7 +81,7 @@ def answer(text):
 def test_agent_retrieves_then_answers_from_its_own_video(mem, monkeypatch):
     sent = scripted_model(monkeypatch, [tool_call(category="car", video_id=OTHER), answer("A grey car stopped at 0:20.")])
     out = agent.ask(VID, [{"role": "user", "content": "Which cars came?"}])
-    assert out == {"answer": "A grey car stopped at 0:20.", "frames": [20.0], "model": "test/model"}
+    assert out.model_dump() == {"answer": "A grey car stopped at 0:20.", "frames": [20.0], "model": "test/model"}
     tool_result = json.loads(sent[1][-1]["content"])
     assert [f["t"] for f in tool_result] == [20.0]  # the model's video_id argument was ignored
 
@@ -88,7 +89,7 @@ def test_agent_retrieves_then_answers_from_its_own_video(mem, monkeypatch):
 def test_agent_reports_bad_tool_args_to_the_model(mem, monkeypatch):
     sent = scripted_model(monkeypatch, [tool_call(category="spaceship"), answer("No matching frames.")])
     out = agent.ask(VID, [{"role": "user", "content": "spaceships?"}])
-    assert out["answer"] == "No matching frames." and out["frames"] == []
+    assert out.answer == "No matching frames." and out.frames == []
     assert "error" in json.loads(sent[1][-1]["content"])
 
 
@@ -113,3 +114,38 @@ def test_falls_back_to_local_store_when_cloud_is_unreachable(monkeypatch, tmp_pa
     monkeypatch.setattr(memory, "_db", None)
     monkeypatch.setenv("QDRANT_URL", "https://cloud.example")
     assert memory.db().collection_exists(memory.COLLECTION) and memory.store == "local"
+
+
+def test_agent_reads_tracker_events_of_its_own_video_only(mem, monkeypatch):
+    monkeypatch.setitem(agent.tracking.JOBS, VID, {"status": "done", "progress": 1.0, "events": [
+        {"t": 12.0, "clock": None, "kind": "arrived", "subject": "car#2", "text": "car#2 entered", "confidence": 0.8}],
+        "votes": {"car#2": {"12.0": 0.9}}})
+    call = {"content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_events", "arguments": "{}"}}]}
+    sent = scripted_model(monkeypatch, [call, answer("car#2 entered at 0:12.")])
+    assert agent.ask(VID, [{"role": "user", "content": "When did cars arrive?"}]).answer == "car#2 entered at 0:12."
+    assert json.loads(sent[1][-1]["content"]) == [{"t": 12.0, "clock": None, "kind": "arrived", "text": "car#2 entered"}]
+    assert "not run" in agent.events_text(OTHER)
+
+
+def test_list_events_gives_events_found_so_far_while_tracking_runs(monkeypatch):
+    monkeypatch.setitem(agent.tracking.JOBS, VID, {"status": "running", "progress": 0.39, "seen": 117.0, "events": [
+        {"t": 46.0, "clock": "14:55:53", "kind": "arrived", "subject": "car#7", "text": "car#7 entered", "confidence": 0.8}],
+        "votes": {"car#7": {"46.0": 0.9}}})
+    out = json.loads(agent.events_text(VID))
+    assert out["events"] == [{"t": 46.0, "clock": "14:55:53", "kind": "arrived", "text": "car#7 entered"}]
+    assert out["tracked_up_to_s"] == 117.0
+
+
+def test_a_time_between_frames_gets_the_nearest_frames_said_as_such(mem, monkeypatch):
+    sent = scripted_model(monkeypatch, [tool_call(t_from=24, t_to=26), answer("At 0:30 a person climbs the fence.")])
+    out = agent.ask(VID, [{"role": "user", "content": "What is happening at 0:25?"}])
+    result = json.loads(sent[1][-1]["content"])
+    assert "nearest" in result["note"] and [f["t"] for f in result["frames"]] == [10.0, 20.0, 30.0]
+    assert out.frames == [30.0]  # the time the answer names
+
+
+def test_the_answer_links_the_video_times_it_mentions():
+    answer = ("**Four people got into car#20 between 11:58:19 (3:18) and 11:58:28 (3:27).**\n"
+              "- 3:18: person#5 got into car#20\n_Covers 0:00-3:54 so far._")
+    assert agent.times_in(answer) == [198, 207]
+    assert agent.times_in("**No colour given for car#20.**\n* _Covers 0:00-0:27 so far._") == []  # bulleted coverage line  # event times between stored frames; not 11:58, 58:19 or the italic line

@@ -28,7 +28,8 @@ def clip_info(filename: str) -> dict | None:
 
 @cache
 def camera_telemetry(camera_id: str) -> dict | None:
-    """Position and pointing of a fixed camera from its KRTD calibration; None if we have no model for it."""
+    """Telemetry of the docked drone holding station over the site: position, altitude and camera pointing. Simulated:
+    the numbers are a real MEVA camera's calibration (KRTD), held constant. None if we have no model for it."""
     path = CAMERA_DIR / f"{camera_id}.krtd"
     if not re.match(CAMERA_ID, camera_id) or not path.exists():
         return None
@@ -39,14 +40,14 @@ def camera_telemetry(camera_id: str) -> dict | None:
     lat, lon = enu_to_latlon(east, north, up)
     return {
         "id": camera_id,
-        "kind": "fixed camera",
+        "kind": "docked drone, on station",
         "lat": round(lat, 6),
         "lon": round(lon, 6),
-        "height_m": round(float(up), 1),  # above the site origin, roughly ground level
+        "height_m": round(float(up), 1),  # altitude above the site origin, roughly ground level
         "heading_deg": round((math.degrees(math.atan2(axis[0], axis[1])) + 360) % 360),
         "tilt_deg": round(math.degrees(math.asin(axis[2])), 1),
         "fov_deg": round(2 * math.degrees(math.atan(k[0, 2] / k[0, 0])), 1),
-        "source": "MEVA camera calibration (KRTD), CC BY 4.0",
+        "source": "Simulated telemetry: held at MEVA camera calibration (KRTD), CC BY 4.0",
     }
 
 

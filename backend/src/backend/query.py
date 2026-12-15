@@ -3,9 +3,9 @@ is rate limited. It reads keywords from the question and runs the same filtered 
 
 import re
 
-from backend import memory
+from backend import memory, tracking
 
-CATEGORIES = ("person", "car", "truck", "bus", "motorcycle", "bicycle", "boat", "animal", "other")
+from backend.schemas import CATEGORIES
 WORDS = {  # question word -> stored category
     "person": "person", "persons": "person", "people": "person", "man": "person", "men": "person", "woman": "person",
     "women": "person", "pedestrian": "person", "pedestrians": "person", "someone": "person",
@@ -64,6 +64,23 @@ def answer(video_id: str, question: str) -> dict:
     category = next((WORDS[w] for w in words if w in WORDS), None)
     t_from, t_to = time_range(q)
     note = "\n\n(Answered from the frame index without an AI model: the model providers are busy.)"
+
+    # the tracker's event log is the most reliable source for who came, went or loitered
+    job = tracking.find_job(video_id)
+    if job and job.get("events") and re.search(r"\b(loiter\w*|arriv\w*|enter\w*|left|leav\w*|got|events?|came|went|happened)\b", q):
+        kind = "loitering" if "loiter" in q else None
+        shown = tracking.shown_events(job)
+        if held := tracking.held_back(job, shown):
+            note = f"\n\n({held} more tracker events are not confirmed by the vision model.)" + note
+        hits = [e for e in shown if (kind is None or e["kind"] == kind)
+                and (category is None or (e["subject"] or "").split("#")[0] == category)
+                and (t_from is None or e["t"] >= t_from) and (t_to is None or e["t"] <= t_to)]
+        if job["status"] != "done":
+            note = f"\n\n(Tracking has covered the video up to {job.get('seen', 0):.0f} s so far.)" + note
+        if not hits:
+            return {"answer": f"No matching events in the object tracker's log." + note, "frames": []}
+        return {"answer": "From the object tracker:\n" + "\n".join(f"- {when(e)}: {e['text']}" for e in hits) + note,
+                "frames": [e["t"] for e in hits]}
 
     if "loiter" in q:
         frames = memory.search(video_id, category="person", t_from=t_from, t_to=t_to, limit=memory.MAX_RESULTS)

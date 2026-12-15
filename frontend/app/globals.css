@@ -2,27 +2,27 @@
 
 /* graphite command-room palette (HSL triplets, shadcn convention) */
 :root {
-  --background: 220 5% 12%;
-  --foreground: 60 4% 90%;
-  --card: 225 5% 15%;
-  --card-foreground: 60 4% 90%;
-  --popover: 225 5% 15%;
-  --popover-foreground: 60 4% 90%;
-  --primary: 220 84% 56%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 220 6% 19%;
-  --secondary-foreground: 60 4% 90%;
-  --muted: 220 6% 19%;
-  --muted-foreground: 223 4% 62%;
-  --accent: 220 6% 21%;
-  --accent-foreground: 60 4% 90%;
-  --destructive: 358 75% 59%;
+  /* one slate hue for every surface and line; one steel-blue accent; amber and red only for state */
+  --background: 215 14% 10%;
+  --foreground: 210 15% 90%;
+  --card: 215 14% 12%;
+  --card-foreground: 210 15% 90%;
+  --popover: 215 14% 14%;
+  --popover-foreground: 210 15% 90%;
+  --primary: 205 70% 56%;
+  --primary-foreground: 215 30% 8%;
+  --secondary: 215 12% 17%;
+  --secondary-foreground: 210 15% 90%;
+  --muted: 215 12% 17%;
+  --muted-foreground: 213 9% 60%;
+  --accent: 215 12% 16%;
+  --accent-foreground: 210 15% 90%;
+  --destructive: 2 68% 60%;
   --destructive-foreground: 0 0% 100%;
-  --border: 223 6% 23%;
-  --input: 223 6% 26%;
-  --ring: 220 84% 56%;
-  --warn: 36 86% 58%;
-  --detect: 249 88% 73%;
+  --border: 215 12% 20%;
+  --input: 215 12% 24%;
+  --ring: 205 70% 56%;
+  --warn: 38 80% 60%;
 }
 
 @theme inline {
@@ -45,11 +45,12 @@
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
+  --color-warn: hsl(var(--warn));
   --font-sans: var(--font-instrument), system-ui, sans-serif;
 }
 
 @layer base {
-  * { border-color: var(--color-border); }
+  * { border-color: var(--color-border); scrollbar-width: thin; scrollbar-color: var(--color-input) transparent; }
   body {
     background: var(--color-background);
     color: var(--color-foreground);
@@ -63,7 +64,7 @@
 
 /* Leaflet on the dark theme */
 .leaflet-container { background: var(--color-background); font-family: inherit; }
-.leaflet-tooltip.zone-label { background: rgba(20, 21, 23, .75); color: #e8e8e6; border: 0; box-shadow: none; padding: 1px 6px; font-size: 11px; }
+.leaflet-tooltip.zone-label { background: hsl(215 14% 10% / .8); color: #e8e8e6; border: 0; box-shadow: none; padding: 1px 6px; font-size: 11px; }
 .leaflet-tooltip.zone-label::before { display: none; }
-.leaflet-control-attribution { background: rgba(20, 21, 23, .7) !important; color: #9a9ca1 !important; font-size: 10px; }
+.leaflet-control-attribution { background: hsl(215 14% 10% / .75) !important; color: #9a9ca1 !important; font-size: 10px; }
 .leaflet-control-attribution a { color: #c9cbd0 !important; }

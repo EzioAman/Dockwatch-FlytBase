@@ -6,12 +6,15 @@ from pathlib import Path
 
 from fastembed import TextEmbedding
 from qdrant_client import QdrantClient, models
+from pydantic import ValidationError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
+
+from backend.schemas import StoredFrame
 
 COLLECTION = "frames"
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"  # 384-d, runs locally via ONNX
 DIM = 384
-MAX_RESULTS = 30  # one video is at most 30 sampled frames
+MAX_RESULTS = 30  # frames per search; whole-video questions page through time with t_from/t_to
 
 # raised when the store is missing or unreachable, so callers can answer 503 instead of crashing
 UNAVAILABLE = (RuntimeError, ResponseHandlingException, UnexpectedResponse)
@@ -62,14 +65,15 @@ def embed(text: str) -> list[float]:
 
 def frame_text(analysis: dict, clock: str | None = None) -> str:
     objects = "; ".join(
-        f"{o['count']} {o['color'] or ''} {o['category']}: {o['description']}".replace("  ", " ") for o in analysis["objects"])
+        f"{o['count']} {o['color'] or ''} {o['category']}: {o['description']}".replace("  ", " ")
+        + ("" if o.get("seen", True) else " (detector only, unconfirmed by the vision model)") for o in analysis["objects"])
     when = f"At {clock[11:19]}. " if clock else ""
-    return f"{when}{analysis['description']} Objects: {objects or 'none'}." + (f" Suspicious: {analysis['reason']}" if analysis["suspicious"] else "")
+    return f"{when}{analysis['description']} Objects: {objects or 'none'}." + (f" Suspicious: {analysis['reason']}" if analysis["suspicious"] else "") + (f" Recommended: {analysis['recommendation']}" if analysis.get("recommendation") else "")
 
 
 def remember(video_id: str, t: float, analysis: dict, clock: str | None = None, camera: dict | None = None) -> None:
     payload = {"video_id": video_id, "t": t, "clock": clock, "camera": camera,
-               "categories": sorted({o["category"] for o in analysis["objects"]}), **analysis}
+               "categories": sorted({o["category"] for o in analysis["objects"] if o.get("seen", True)}), **analysis}
     point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{video_id}/{t}"))  # re-analysing a frame overwrites, never duplicates
     db().upsert(COLLECTION, points=[models.PointStruct(id=point_id, vector=embed(frame_text(analysis, clock)), payload=payload)])
 
@@ -88,4 +92,10 @@ def search(video_id: str, query: str | None = None, category: str | None = None,
         hits = db().query_points(COLLECTION, query=embed(query), query_filter=flt, limit=limit, with_payload=True).points
     else:  # no text: return matching frames in time order
         hits, _ = db().scroll(COLLECTION, scroll_filter=flt, limit=limit, order_by="t", with_payload=True)
-    return sorted((h.payload for h in hits), key=lambda p: p["t"])
+    frames = []
+    for h in hits:
+        try:
+            frames.append(StoredFrame.model_validate(h.payload).model_dump())
+        except ValidationError:  # a point stored by older code: skip it rather than fail the whole question
+            print(f"skipping frame point {h.id}: payload does not match StoredFrame")
+    return sorted(frames, key=lambda p: p["t"])

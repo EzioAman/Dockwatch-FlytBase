@@ -35,7 +35,10 @@ export type CachedFrame = { analysis: FrameAnalysis; model: string } | { skipped
 export interface VideoCache { videoId: string; frames: Record<string, CachedFrame> }
 
 // shortcut: identifies a file by name, size and modified time, not its content; hash the file if two different videos could share all three
-export const cacheKey = (f: File) => `dockwatch:${f.name}:${f.size}:${f.lastModified}`
+// bump PIPELINE when what an analysis contains changes (detector, prompts, schema): older cached analyses are then
+// not replayed, so a frame never shows counts from code that is no longer running
+const PIPELINE = 3
+export const cacheKey = (f: File) => `dockwatch:v${PIPELINE}:${f.name}:${f.size}:${f.lastModified}`
 
 export function readCache(key: string): VideoCache | null {
   try { return JSON.parse(localStorage.getItem(key) ?? "null") } catch { return null }
