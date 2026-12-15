@@ -1,5 +1,7 @@
 // Mirrors backend/src/backend/api.py (FrameAnalysis). Keep the two in step.
-export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+// Unset: the backend is on the same host as the page, port 8000 (localhost locally, the VM's IP when deployed).
+export const API_URL = process.env.NEXT_PUBLIC_API_URL
+  ?? (typeof window === "undefined" ? "http://localhost:8000" : `${window.location.protocol}//${window.location.hostname}:8000`)
 
 export type Label = "person" | "car" | "truck" | "bus" | "motorcycle" | "bicycle" | "boat" | "animal" | "fire" | "smoke" | "other"
 
