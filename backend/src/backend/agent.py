@@ -34,6 +34,9 @@ EVENTS
 - For when things arrived, left, got into or out of a car, loitered, or how many there were, call list_events
   first: its events come from the object tracker and are more reliable than frame descriptions for timing and
   counts. Give an event's time from list_events, not from the first frame that mentions the object.
+- For anything suspicious, alerts or safety questions, call search_frames with suspicious_only=true as well
+  as list_events. A flagged frame is an alert even when the tracker logged no event for it; report its time,
+  reason and recommendation.
 - Name objects by their tracker name (e.g. car#2) and add colour or detail from frames near the same time
   (e.g. "a white car (car#2) entered at 0:12").
 - "In view at the start" describes 0:00 only: a parked object can drop out later without a "left" event, so for
@@ -46,7 +49,8 @@ EVENTS
 ANSWER FORMAT (Markdown)
 - First line: **the direct answer in one sentence**, in bold.
 - Then, only when there is evidence worth showing, at most 3 bullets, one per moment: "- m:ss: what was seen".
-- When clock is set, give times as clock time (HH:MM:SS) with m:ss in brackets; otherwise use m:ss.
+- Every moment you mention must carry its m:ss video time, copied from the tool result's "time" field (never raw
+  seconds like 25.8). When clock is set, give the clock time (HH:MM:SS) with the m:ss in brackets.
 - Only when this prompt says frames are not available yet, end with one short line in italics,
   e.g. "_Covers 0:00-0:27 so far._"
 - When the answer involves an alert, a suspicious frame or a safety risk, end with one bullet
@@ -130,7 +134,7 @@ def run_tools(state: State) -> dict:
                 frames = memory.search(state["video_id"], **{**args, "t_from": max(0.0, (args["t_from"] or 0) - NEAR_S),
                                                              "t_to": (args["t_to"] if args["t_to"] is not None else 1e9) + NEAR_S})
                 note = f"no frame in that window; these are the nearest frames within {NEAR_S:g} s of it"
-            listed = [{k: f.get(k) for k in ("t", "clock", "description", "objects", "suspicious", "reason")} for f in frames]
+            listed = [{"time": mmss(f["t"]), **{k: f.get(k) for k in ("t", "clock", "description", "objects", "suspicious", "reason", "recommendation")}} for f in frames]
             content = json.dumps({"note": note, "frames": listed} if note else listed)
         except ValidationError as e:  # the model's arguments break the schema: tell it which, so it can retry
             content = json.dumps({"error": "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())})
@@ -140,28 +144,41 @@ def run_tools(state: State) -> dict:
     return {"messages": results}
 
 
+def mmss(t: float) -> str:
+    return f"{int(t // 60)}:{int(t % 60):02d}"
+
+
+def flagged(video_id: str) -> list[dict]:
+    """The vision model's alerts: a flagged frame is an alert even when the tracker logged nothing for it."""
+    return [{"time": mmss(f["t"]), "t": f["t"], "reason": f["reason"], "recommendation": f.get("recommendation")}
+            for f in memory.search(video_id, suspicious_only=True, limit=memory.MAX_RESULTS)]
+
+
 def events_text(video_id: str) -> str:
+    alerts = flagged(video_id)
     job = tracking.find_job(video_id)
     if job is None:
         # Real-Time mode: no tracker, so the events are the ones the vision model reported frame by frame
-        seen = [{"t": f["t"], "clock": f["clock"], "kind": e["kind"], "text": e["text"]}
+        seen = [{"time": mmss(f["t"]), "t": f["t"], "clock": f["clock"], "kind": e["kind"], "text": e["text"]}
                 for f in memory.search(video_id, limit=30) for e in f["events"]]
         if not seen:
             return json.dumps({"error": "object tracking was not run for this video, and no frame reported events"})
         return json.dumps({"source": "vision model (no tracker): events seen in sampled frames, less exact in "
-                                     "timing and counts than tracker events", "events": seen})
+                                     "timing and counts than tracker events", "events": seen, "flagged_frames": alerts})
     # only events the tracker and the vision model both back (tracking.shown_events); the rest are held back
     shown = tracking.shown_events(job)
-    found = [{k: e[k] for k in ("t", "clock", "kind", "text")} for e in shown]
+    found = [{"time": mmss(e["t"]), **{k: e[k] for k in ("t", "clock", "kind", "text")}} for e in shown]
     held = tracking.held_back(job, shown)
     if job["status"] != "done":
         # tracking publishes events as it goes, so the part already tracked is usable now
         return json.dumps({"status": job["status"], "tracked_up_to_s": job.get("seen", 0), "error": job.get("error"),
                            "note": "tracking has not finished; these are events up to tracked_up_to_s, "
-                                   "say later events are not known yet", "events": found, "held_back": held})
-    if held:
-        return json.dumps({"events": found, "held_back": held,
-                           "note": "held_back events are of objects the vision model rejected; they are not facts"})
+                                   "say later events are not known yet", "events": found, "held_back": held,
+                           "flagged_frames": alerts})
+    if held or alerts:
+        return json.dumps({"events": found, "held_back": held, "flagged_frames": alerts,
+                           "note": "held_back events are of objects the vision model rejected; they are not facts. "
+                                   "flagged_frames are the vision model's alerts, even with no tracker event"})
     return json.dumps(found)
 
 

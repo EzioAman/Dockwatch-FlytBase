@@ -123,16 +123,19 @@ def test_agent_reads_tracker_events_of_its_own_video_only(mem, monkeypatch):
     call = {"content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_events", "arguments": "{}"}}]}
     sent = scripted_model(monkeypatch, [call, answer("car#2 entered at 0:12.")])
     assert agent.ask(VID, [{"role": "user", "content": "When did cars arrive?"}]).answer == "car#2 entered at 0:12."
-    assert json.loads(sent[1][-1]["content"]) == [{"t": 12.0, "clock": None, "kind": "arrived", "text": "car#2 entered"}]
+    listed = json.loads(sent[1][-1]["content"])
+    assert listed["events"] == [{"time": "0:12", "t": 12.0, "clock": None, "kind": "arrived", "text": "car#2 entered"}]
+    # the vision model's alerts come with the events, even with no tracker event for them
+    assert listed["flagged_frames"] and all(f["reason"] for f in listed["flagged_frames"])
     assert "not run" in agent.events_text(OTHER)
 
 
-def test_list_events_gives_events_found_so_far_while_tracking_runs(monkeypatch):
+def test_list_events_gives_events_found_so_far_while_tracking_runs(mem, monkeypatch):
     monkeypatch.setitem(agent.tracking.JOBS, VID, {"status": "running", "progress": 0.39, "seen": 117.0, "events": [
         {"t": 46.0, "clock": "14:55:53", "kind": "arrived", "subject": "car#7", "text": "car#7 entered", "confidence": 0.8}],
         "votes": {"car#7": {"46.0": 0.9}}})
     out = json.loads(agent.events_text(VID))
-    assert out["events"] == [{"t": 46.0, "clock": "14:55:53", "kind": "arrived", "text": "car#7 entered"}]
+    assert out["events"] == [{"time": "0:46", "t": 46.0, "clock": "14:55:53", "kind": "arrived", "text": "car#7 entered"}]
     assert out["tracked_up_to_s"] == 117.0
 
 
