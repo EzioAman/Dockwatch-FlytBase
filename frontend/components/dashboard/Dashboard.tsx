@@ -26,6 +26,9 @@ const ALERT_KINDS = new Set(["loitering", "animal", "after_hours"]) // tracker e
 const YOLO_WEIGHT = 0.7, VLM_WEIGHT = 0.3, EVENT_CUTOFF = 0.75
 const MAX_IN_FLIGHT = 1 // one at a time: each frame is sent with the previous analysis as history, which must be finished first
 const MIN_GAP_MS = 6500 // Groq free tier lists 10 requests/min for this model; stay under it
+// crypto.randomUUID exists only on HTTPS or localhost; the VM serves plain http, so fall back to 32 random hex chars
+const newVideoId = () => typeof crypto.randomUUID === "function" ? crypto.randomUUID()
+  : Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("")
 const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((ok, fail) => {
   const id = setTimeout(ok, ms)
   signal.addEventListener("abort", () => { clearTimeout(id); fail(signal.reason) }, { once: true })
@@ -52,7 +55,7 @@ function useFrameIndex(src: string | null, key: string | null, clip: ClipInfo | 
     if (!src || !key) return
     // a file seen before keeps its video id and earlier results, so it costs no model calls again; each mode has its own sample times
     const store = `${key}:${motionOnly ? "motion" : "all"}`
-    const cache: VideoCache = readCache(store) ?? { videoId: crypto.randomUUID(), frames: {} }
+    const cache: VideoCache = readCache(store) ?? { videoId: newVideoId(), frames: {} }
     const ctl = new AbortController(), signal = ctl.signal, videoId = cache.videoId
     const save = (t: number, entry: VideoCache["frames"][string]) => { cache.frames[t] = entry; writeCache(store, cache) }
     const v = document.createElement("video")
@@ -521,7 +524,7 @@ export function Dashboard() {
     for (const mode of ["motion", "all"]) {
       const store = `${upload.key}:${mode}`, cache = readCache(store)
       if (cache) void cancelTracking(cache.videoId)
-      writeCache(store, { videoId: crypto.randomUUID(), frames: {} })
+      writeCache(store, { videoId: newVideoId(), frames: {} })
     }
     URL.revokeObjectURL(upload.url)
     setUpload({ ...upload, url: URL.createObjectURL(upload.file) })
