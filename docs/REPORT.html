@@ -1,0 +1,233 @@
+<!DOCTYPE html><html><head><meta charset='utf-8'><title>Dockwatch report</title><style>
+@page { size: A4; margin: 18mm 18mm; }
+body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1a1a1a; }
+h1 { font-size: 20pt; margin: 0 0 4pt; } h2 { font-size: 14pt; margin: 16pt 0 6pt; break-after: avoid; }
+p, li { margin: 4pt 0; } hr { border: 0; border-top: 1px solid #ccc; margin: 12pt 0; }
+table { border-collapse: collapse; width: 100%; margin: 6pt 0; font-size: 9.5pt; break-inside: avoid; }
+th, td { border: 1px solid #bbb; padding: 4pt 6pt; vertical-align: top; text-align: left; } th { background: #f0f0f0; }
+code { font-family: Consolas, monospace; font-size: 9pt; }
+pre { background: #f6f6f6; border: 1px solid #ddd; padding: 6pt 8pt; white-space: pre-wrap; font-size: 8.5pt; }
+img { max-width: 100%; display: block; margin: 8pt auto; break-inside: avoid; }
+</style></head><body><h1>Dockwatch: a drone security analyst agent</h1>
+<p>FlytBase Agentic AI Engineer assignment · Aman Sinha · 16 Dec 2026</p>
+<p><strong>Live prototype:</strong> http://dockwatch.centralindia.cloudapp.azure.com:3000 · <strong>Video walkthrough:</strong> [link]</p>
+<hr />
+<h2>1. Feature spec</h2>
+<p><strong>Value to a property owner.</strong> Nobody wants to watch hours of dock footage. Dockwatch watches it for them: it logs who and what came and went, raises an alert the moment something needs attention, and answers questions about the footage later, with every answer linked to the moment in the video.</p>
+<p><strong>Key requirements</strong></p>
+<ol>
+<li><strong>Log and alert.</strong> Every arrival and departure is logged with its time. Loitering, animals, people on site after hours, and anything the vision model judges risky raise an alert with a recommended action.</li>
+<li><strong>Index every analysed frame.</strong> Frames can be queried by time, by object, by meaning, or flagged-only ("show all truck events").</li>
+<li><strong>Keep context across the whole video.</strong> The agent answers follow-up questions from the frame index and the event log, not from the last frame it saw.</li>
+</ol>
+<hr />
+<h2>2. Architecture</h2>
+<p><img alt="Dockwatch pipeline" src="diagrams/pipeline.png" /></p>
+<p>The tracker logs events (arrived, left, got in or out of a car, loitering, animal, after hours). The vision model describes each sent frame (colours, actions, things YOLO can't see such as animals, fire or smoke) and flags it as suspicious with a reason and a recommended action.</p>
+<p><img alt="How the agent answers" src="diagrams/agent.png" /></p>
+<p><strong>Why two models.</strong> The vision model alone could not be trusted with counts or timing: it re-counted the same parked row differently in every frame and repeated its last description. YOLO plus ByteTrack measures: each object gets an ID (car#14) and exact times, five times a second. The vision model adds what a detector cannot say: colour, what someone is doing, and whether it matters.</p>
+<p><strong>Storage.</strong> Analysed frames go into Qdrant with their time, site clock, object categories and suspicious flag, embedded locally with FastEmbed <code>BAAI/bge-small-en-v1.5</code> (384 dimensions, cosine). Today Qdrant runs on local disk; Qdrant Cloud is one environment variable away. The browser also caches analyses, so reopening a video costs no new model calls.</p>
+<p><strong>Alerting.</strong> Two sources:</p>
+<ul>
+<li><strong>Rules on measured tracks:</strong> loitering (a person in view at least 60 s who moves less than 15% of the frame), an animal in view, and a person first seen between 22:00 and 05:00 site time.</li>
+<li><strong>The vision model's judgement:</strong> a frame is flagged when what it sees would need a guard's attention. It gives a short reason and a recommended action.</li>
+</ul>
+<hr />
+<h2>3. Approach and key decisions</h2>
+<p><strong>Assumptions</strong></p>
+<ul>
+<li>Fixed security-camera clips stand in for drone footage: the camera is treated as a docked drone holding station.</li>
+<li>Telemetry is simulated from the dataset's camera calibration, and the dashboard says so.</li>
+<li>"Night" is 22:00 to 05:00 site time; loitering is at least 60 s in view while moving less than 15% of the frame.</li>
+<li>Only free-tier models are used, so throughput is about 2 vision frames a minute per Groq account.</li>
+<li>The motion thresholds were tuned on two clips.</li>
+</ul>
+<p>The full decision log, with every replaced version, is in <code>DECISIONS.md</code>. The ones that shaped the build:</p>
+<p><strong>Real video, not text frames.</strong> The brief allows simulated text frames, but grading asks for frames "described meaningfully". I used two 5-minute clips from the MEVA dataset (Kitware and IARPA, CC BY 4.0): fixed security cameras at the Muscatatuck site, Indiana, March 2018. G328 is a quiet parking lot; G436 is a busy kerb. A night clip of a bear on a driveway is the emergency test. <em>[Record the bear clip's source and licence here.]</em></p>
+<p><strong>Telemetry from real calibration.</strong> MEVA has no drone flight logs, so I treat the camera as a docked drone holding station. Its position, height, heading, tilt and field of view come from MEVA's calibration files (KRTD), not invented numbers. For G328 that is 39.050499, -85.528535, 5.9 m up, facing 152°, view 67.5°. The dashboard labels it "Simulated telemetry". If a video has no telemetry, the map asks for latitude and longitude.</p>
+<p><strong>Look every 3 s, send only on motion.</strong> This is my main design idea. The browser shrinks each look to a 64×36 grey thumbnail and compares it with the one 3 s earlier. It sends a frame only when at least 2 thumbnail pixels changed by more than 40 brightness levels, at least 9 s after the last send, along with the earlier image so the model can say what moved.</p>
+<ul>
+<li><strong>Why:</strong> my first version sampled every 10 s and missed motion. A maroon car crossed G328 between 0:26 and 0:34; it appeared in one frame, and the agent then answered "no car crossed", because one still can't show movement.</li>
+<li><strong>Measured on G328:</strong> 10 frames sent out of 100 looks, covering both cars, the walkers and the cyclist.</li>
+<li><strong>Cost:</strong> movement under 2 thumbnail pixels in 3 s is never sent, and the thresholds were tuned on two clips.</li>
+</ul>
+<p><strong>YOLO gets the larger say: the 70/30 vote.</strong> Each tracker event scores 0.7 × YOLO's vote + 0.3 × the vision model's vote, and is shown at 0.75 or more. A track YOLO kept counts as a full vote, so an event shows as soon as it is tracked and is hidden only if the vision model rejects the object. I got here in three steps:</p>
+<ol>
+<li>Using YOLO's raw confidence hid 27 of 29 real events on G328, including a real far car (car#20, confidence about 0.30).</li>
+<li>Lowering the cutoff to 0.5 still hid car#20 (0.48).</li>
+<li>Counting a kept track as a full vote fixed it.</li>
+</ol>
+<p><strong>The vision model checks the detector, with evidence.</strong> On the bear clip YOLO took a mailbox for a person, so the vision model can reject a detection, but only when it can say what is really there. Small, far or dark is not a mistake. A rejected object is kept, marked "unconfirmed", never deleted.</p>
+<p><strong>No fixed alert list.</strong> An early prompt listed fire, climbing, weapons and so on. A real case can be anything, so the model now judges by meaning and must give its reason.</p>
+<hr />
+<h2>4. Tool choices</h2>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>YOLO26s + ByteTrack</strong> (ultralytics, CPU, 960 px)</td>
+<td>Measured identity and timing. YOLO26n was 2.7× faster but missed the cyclist; at 3 frames/s the tracker lost the start of a fast car. 960 px found 11–12 of ~16 distant people versus 5–6 at 640, for ~1.7× the time.</td>
+</tr>
+<tr>
+<td><strong>Qwen <code>qwen3.8-27b</code> on Groq</strong> (vision)</td>
+<td>Free, fast (a frame in 4–9 s), and the only Groq model on my account that takes images. Replies are forced into a strict JSON schema checked by Pydantic.</td>
+</tr>
+<tr>
+<td><strong>GPT-OSS 120B on Groq</strong> (agent)</td>
+<td>Free and fast for tool calling.</td>
+</tr>
+<tr>
+<td><strong>OpenRouter free models</strong> (fallback)</td>
+<td>On a Groq rate limit the same request goes to Gemma 4 31B, Nemotron 3.5 Super VL, then Muse Ember, in fixed order. Gemini was removed: no answer in 120 s.</td>
+</tr>
+<tr>
+<td><strong>LangGraph</strong></td>
+<td>A small model → tools → model loop with two tools. Chat memory travels with each request (last 20 messages), so I did not add <code>MemorySaver</code>: it would duplicate the chat, be lost on restart, and break with more than one worker.</td>
+</tr>
+<tr>
+<td><strong>Qdrant + FastEmbed</strong></td>
+<td>Search by meaning plus filters for time, category and flagged-only. Embeddings run locally, with no API calls.</td>
+</tr>
+<tr>
+<td><strong>FastAPI, Next.js, Leaflet</strong></td>
+<td>A typed API and a dashboard: frames on the left, satellite map and events in the centre, video and chat on the right.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>5. Making it fast on free tiers</h2>
+<p>The slow part is the free vision model, not YOLO: about 2 frames a minute per Groq account.</p>
+<table>
+<thead>
+<tr>
+<th>Where the time went</th>
+<th>What I did</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Vision quota</td>
+<td>Motion gating; five Groq keys take frames in turn, each resting 5 s</td>
+<td>G328: 10 sends per 100 looks</td>
+</tr>
+<tr>
+<td>Groq SDK silently retrying with long waits</td>
+<td>Turned SDK retries off so the fallback reacts at once</td>
+<td>Fallback starts immediately</td>
+</tr>
+<tr>
+<td>YOLO loading on first upload</td>
+<td>Warm YOLO when the server starts</td>
+<td>First frame 4.4–8.8 s after upload</td>
+</tr>
+<tr>
+<td>A leftover tracking job from the previous video</td>
+<td>Newest video wins</td>
+<td>Was 91.5 s per frame; gone</td>
+</tr>
+<tr>
+<td>Every model rate limited</td>
+<td><code>query.py</code> answers keyword questions straight from the index</td>
+<td>Chat still answers basic questions</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Real-Time mode</strong> (experimental switch) skips YOLO entirely. The bear was found and flagged in 14.4 s on the fallback model. It isn't truly real-time; that needs a paid or local vision model, but the pipeline would stay the same.</p>
+<hr />
+<h2>6. Testing</h2>
+<ul>
+<li><strong>75 unit tests, all passing</strong> (pytest). For example:<ul>
+<li>A passing car is logged; a parked one is not.</li>
+<li>A person on site at night raises an after-hours alert.</li>
+<li>Loitering needs a long stay with little movement.</li>
+<li>"Got into a car" needs the car to drive off.</li>
+<li>"Show all truck events" lists only trucks, with site time.</li>
+<li>The agent never reads another video's frames or events.</li>
+</ul>
+</li>
+<li><strong>Dynamic and emergency inputs:</strong> the night bear clip, a clip with no telemetry (the map asks for coordinates), Groq rate limits during a run (the fallback takes over, shown as a toast), and oversized or malformed input (rejected, covered by unit tests).</li>
+</ul>
+<hr />
+<h2>7. Results</h2>
+<p><strong>Frame description</strong> (G328, 0:30, checked against the footage): "a maroon car driving from left to right along the road".</p>
+<p><strong>Event log</strong> (G436, checked against the footage): "person#23 got into car#19" at 3:05. A silver car pulled up at 2:22, a person went to its door, and it drove off at 3:38.</p>
+<p><strong>Alert with recommendation</strong> (bear clip): flagged "Animal on property at night" at 0:09. One recommendation the model gave on this clip: "Guard to check driveway and safely remove animal from property".</p>
+<p><strong>Agent answer</strong> (bear clip, "What happened in the video?"): "Five cars were parked at the start, a dark animal crossed the driveway, and then a person stood near a tree at the street edge." It is followed by three timed bullets, each linking to its moment.</p>
+<p><strong>Honest limits seen:</strong></p>
+<ul>
+<li>Very distant people are missed, and overlapping people split into extra IDs (three walkers became five).</li>
+<li>Night footage is harder.</li>
+<li>One run detected the white van twice.</li>
+<li>Free fallback models vary in quality, so every reply is schema-checked and retried once.</li>
+</ul>
+<hr />
+<h2>8. Scale</h2>
+<ul>
+<li><strong>The context doesn't grow with the video.</strong> Each question pulls at most 30 frames plus the event log.</li>
+<li><strong>Motion gating</strong> sends about one frame in ten on a quiet scene, which keeps a free quota usable. Busy scenes are capped at one send per 9 s.</li>
+<li><strong>Capacity grows by adding keys</strong>, with OpenRouter and the no-LLM fallback behind them.</li>
+<li><strong>Moving to Qdrant Cloud</strong> is one environment variable.</li>
+<li><strong>The real limit today:</strong> tracking takes about 3 minutes of CPU per 5-minute clip on one server. Many docks would need a GPU and a job queue, with one tracker worker per camera stream.</li>
+</ul>
+<p><strong>Deployment:</strong> an Azure VM (Standard_D4as_v4, 4 vCPU, 16 GB, Central India). I chose a fixed-performance size over a burstable one, because sustained YOLO runs would use up a burstable VM's CPU credits and slow it down.</p>
+<hr />
+<h2>9. How I used AI tools</h2>
+<p><em>[Fill in: what you did before your first prompt.]</em></p>
+<p>My first prompt, verbatim:</p>
+<pre><code class="language-text">Role:
+Ponlytail-Ultra, A senior lazy developer following the Andrej Parthy Skills to help design, plan, advice and write the code (not overwrite my code without permission)
+Context:
+E:\All Projects and Editors\FlytBase pdf
+
+* Assignment: Attached as a PDF to this email (also available on the submission link)
+* Submission link: https://eval.lifeatflytbase.com/assignment/92957460-e19a-4065-9936-1315303d12ff
+* Deadline: Wednesday 16 December, 2026 at 11:00 am IST
+
+Task:
+Read the project dir pdf to understand the assignment. And before creating a roadmap, throughly list out the problems we will encounter and their solutions, parts where I need to make the decisions, What stacks should I start with, backend and frontend lock with? (uv and pnpm or something else)
+
+References:
+Check online for open-source drone footages, Dashboard from FlytBase, if you can't find the official design of theirs, ask me to provide it, sidewise suggest some other drone-to-interface-dashboard to me.
+Scope:
+current scope is different from the pdf scope. Current scope is just to list out the tech stack, things to lock in and what other things I need, decide the libraries and their trade-offs, decisions to be marked into a separate md file called DECISIONS.md
+
+Output:
+
+1. Task 1 [What the Assignment is]
+2. Task 2 [Tech stacks to lock-in with tradeoffs]
+3. Decisions I need to take in a mcq format and you read it.
+
+Rule:
+
+1. Do NOT go outside the box thinking, stay within the scope of PDF
+2. Do NOT invent any information
+3. Before finalising the tech stack, check the compatibale versions first
+4. If something you don't know or has a 70% or less confidence, ASK don't COMMIT
+5. Do NOT over write my code, ask me for approval.
+6. Use skills where needed. (preffered always)
+</code></pre>
+<p>Claude Code wrote most of the code. I set the rules, reviewed every change, and corrected it when it went wrong. Some examples:</p>
+<ul>
+<li><strong>The mailbox.</strong> On the night clip YOLO thought a mailbox was a person. I caught it, and that's why the vision model has a veto.</li>
+<li><strong>The vote.</strong> My first voting rule hid 27 of 29 real events. I flipped it so YOLO has the larger say.</li>
+<li><strong>A hard-coded rule.</strong> At one point a line was added for one test case ("a mailbox or post is not a person"). I had it removed: rules must not be written for one clip.</li>
+<li><strong>Checking, not trusting.</strong> I asked for every number to be measured on this project, and for compatible library versions to be checked before choosing the stack. Each decision, with its reason and cost, went into <code>DECISIONS.md</code> as I worked.</li>
+</ul>
+<p><em>[New tools: say which of LangGraph, Qdrant, YOLO/ByteTrack or VLMs were new to you, and how you learned them.]</em></p>
+<hr />
+<h2>10. Next steps</h2>
+<ul>
+<li>Real drone footage with flight logs, so the telemetry moves.</li>
+<li>A local or paid vision model for true real-time.</li>
+<li>GPU tracking and a job queue for many docks.</li>
+<li>Tune the motion thresholds and tracker rules on more than two clips.</li>
+<li>HTTPS and a domain for the deployment.</li>
+</ul>
+<hr />
+<p><em>Data: MEVA dataset (Kitware Inc., IARPA), CC BY 4.0, https://mevadata.org. YOLO26 by Ultralytics, AGPL-3.0.</em></p></body></html>
